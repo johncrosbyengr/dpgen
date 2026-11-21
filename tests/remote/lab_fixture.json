@@ -1,0 +1,3342 @@
+{
+ "flattened": {
+  "examples/CH4-refact-dpdispatcher/machine-ali-ehpc.json": {
+   "api_version": "1.0",
+   "fp": {
+    "_comments": "In user_backward_files, define output files to be collected.",
+    "command": "vasp_std",
+    "machine": {
+     "batch_type": "PBS",
+     "context_type": "SSHContext",
+     "local_root": "./",
+     "remote_profile": {
+      "hostname": "39.xxx.xx.xx",
+      "username": "fengbo"
+     },
+     "remote_root": "/home/fengbo/work_path_dpdispatcher_test"
+    },
+    "resources": {
+     "batch_type": "PBS",
+     "cpu_per_node": 32,
+     "gpu_per_node": 0,
+     "group_size": 1,
+     "number_node": 1,
+     "queue_name": "G_32_128",
+     "source_list": [
+      "~/vasp.env"
+     ]
+    },
+    "user_backward_files": [],
+    "user_forward_files": [
+     "vdw_kernel.bindat"
+    ]
+   },
+   "fp_command": "vasp_std",
+   "fp_group_size": 1,
+   "fp_machine": {
+    "batch_type": "PBS",
+    "context_type": "SSHContext",
+    "local_root": "./",
+    "remote_profile": {
+     "hostname": "39.xxx.xx.xx",
+     "username": "fengbo"
+    },
+    "remote_root": "/home/fengbo/work_path_dpdispatcher_test"
+   },
+   "fp_resources": {
+    "batch_type": "PBS",
+    "cpu_per_node": 32,
+    "gpu_per_node": 0,
+    "group_size": 1,
+    "number_node": 1,
+    "queue_name": "G_32_128",
+    "source_list": [
+     "~/vasp.env"
+    ]
+   },
+   "fp_user_backward_files": [],
+   "fp_user_forward_files": [
+    "vdw_kernel.bindat"
+   ],
+   "model_devi": {
+    "_comments": "In user_backward_files, define output files to be collected.",
+    "command": "lmp",
+    "machine": {
+     "batch_type": "PBS",
+     "context_type": "SSHContext",
+     "local_root": "./",
+     "remote_profile": {
+      "hostname": "39.xxx.xx.xx",
+      "username": "fengbo"
+     },
+     "remote_root": "/home/fengbo/work_path_dpdispatcher_test"
+    },
+    "resources": {
+     "batch_type": "PBS",
+     "cpu_per_node": 4,
+     "gpu_per_node": 1,
+     "group_size": 5,
+     "number_node": 1,
+     "queue_name": "T4_4_15",
+     "source_list": [
+      "/home/fengbo/deepmd.1.2.4.env"
+     ]
+    },
+    "user_backward_files": [
+     "HILLS"
+    ],
+    "user_forward_files": []
+   },
+   "model_devi_command": "lmp",
+   "model_devi_group_size": 5,
+   "model_devi_machine": {
+    "batch_type": "PBS",
+    "context_type": "SSHContext",
+    "local_root": "./",
+    "remote_profile": {
+     "hostname": "39.xxx.xx.xx",
+     "username": "fengbo"
+    },
+    "remote_root": "/home/fengbo/work_path_dpdispatcher_test"
+   },
+   "model_devi_resources": {
+    "batch_type": "PBS",
+    "cpu_per_node": 4,
+    "gpu_per_node": 1,
+    "group_size": 5,
+    "number_node": 1,
+    "queue_name": "T4_4_15",
+    "source_list": [
+     "/home/fengbo/deepmd.1.2.4.env"
+    ]
+   },
+   "model_devi_user_backward_files": [
+    "HILLS"
+   ],
+   "model_devi_user_forward_files": [],
+   "train": {
+    "command": "dp",
+    "machine": {
+     "batch_type": "PBS",
+     "context_type": "SSHContext",
+     "local_root": "./",
+     "remote_profile": {
+      "hostname": "39.xxx.xx.xx",
+      "username": "fengbo"
+     },
+     "remote_root": "/home/fengbo/work_path_dpdispatcher_test"
+    },
+    "resources": {
+     "batch_type": "PBS",
+     "cpu_per_node": 4,
+     "custom_flags": [
+      "#SBATCH --mem=32G"
+     ],
+     "gpu_per_node": 1,
+     "group_size": 1,
+     "number_node": 1,
+     "para_deg": 3,
+     "queue_name": "T4_4_15",
+     "source_list": [
+      "/home/fengbo/deepmd.1.2.4.env"
+     ],
+     "strategy": {
+      "if_cuda_multi_devices": true
+     }
+    }
+   },
+   "train_command": "dp",
+   "train_group_size": 1,
+   "train_machine": {
+    "batch_type": "PBS",
+    "context_type": "SSHContext",
+    "local_root": "./",
+    "remote_profile": {
+     "hostname": "39.xxx.xx.xx",
+     "username": "fengbo"
+    },
+    "remote_root": "/home/fengbo/work_path_dpdispatcher_test"
+   },
+   "train_resources": {
+    "batch_type": "PBS",
+    "cpu_per_node": 4,
+    "custom_flags": [
+     "#SBATCH --mem=32G"
+    ],
+    "gpu_per_node": 1,
+    "group_size": 1,
+    "number_node": 1,
+    "para_deg": 3,
+    "queue_name": "T4_4_15",
+    "source_list": [
+     "/home/fengbo/deepmd.1.2.4.env"
+    ],
+    "strategy": {
+     "if_cuda_multi_devices": true
+    }
+   }
+  },
+  "examples/CH4-refact-dpdispatcher/machine-dpcloudserver.json": {
+   "api_version": "1.0",
+   "fp": {
+    "command": "mpirun -n 16 vasp_std",
+    "machine": {
+     "batch_type": "DpCloudServer",
+     "context_type": "DpCloudServerContext",
+     "local_root": "./",
+     "remote_profile": {
+      "email": "yfb222333",
+      "input_data": {
+       "backward_files": [],
+       "command": null,
+       "job_name": "dpgen_20210630_job",
+       "job_resources": null,
+       "job_type": "indicate",
+       "log_file": "dp_cloud_server.log",
+       "machine": {
+        "platform": "ali",
+        "resources": {
+         "cpu_num": 32,
+         "disk_size": 200,
+         "image_name": "deepmd-vasp-cloudserver-v8",
+         "mem_limit": 64,
+         "region": "cn-beijing",
+         "time_limit": "2:00:00"
+        }
+       }
+      },
+      "password": "",
+      "program_id": 0
+     }
+    },
+    "resources": {
+     "batch_type": "DpCloudServer",
+     "cpu_per_node": 32,
+     "gpu_per_node": 0,
+     "group_size": 5,
+     "number_node": 1,
+     "queue_name": "CPU",
+     "source_list": [
+      "/opt/intel/oneapi/setvars.sh"
+     ]
+    }
+   },
+   "fp_command": "mpirun -n 16 vasp_std",
+   "fp_group_size": 5,
+   "fp_machine": {
+    "batch_type": "DpCloudServer",
+    "context_type": "DpCloudServerContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "yfb222333",
+     "input_data": {
+      "backward_files": [],
+      "command": null,
+      "job_name": "dpgen_20210630_job",
+      "job_resources": null,
+      "job_type": "indicate",
+      "log_file": "dp_cloud_server.log",
+      "machine": {
+       "platform": "ali",
+       "resources": {
+        "cpu_num": 32,
+        "disk_size": 200,
+        "image_name": "deepmd-vasp-cloudserver-v8",
+        "mem_limit": 64,
+        "region": "cn-beijing",
+        "time_limit": "2:00:00"
+       }
+      }
+     },
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "fp_resources": {
+    "batch_type": "DpCloudServer",
+    "cpu_per_node": 32,
+    "gpu_per_node": 0,
+    "group_size": 5,
+    "number_node": 1,
+    "queue_name": "CPU",
+    "source_list": [
+     "/opt/intel/oneapi/setvars.sh"
+    ]
+   },
+   "model_devi": {
+    "command": "lmp -i input.lammps -v restart 0",
+    "machine": {
+     "batch_type": "DpCloudServer",
+     "context_type": "DpCloudServerContext",
+     "local_root": "./",
+     "remote_profile": {
+      "email": "yfb222333",
+      "input_data": {
+       "backward_files": [],
+       "command": null,
+       "job_name": "dpgen_20210630_job",
+       "job_resources": null,
+       "job_type": "indicate",
+       "log_file": "dp_cloud_server.log",
+       "machine": {
+        "platform": "ali",
+        "resources": {
+         "cpu_num": 4,
+         "disk_size": 100,
+         "gpu_type": "1 * NVIDIA P100",
+         "image_name": "yfb-deepmd-kit-1.2.4-cuda10",
+         "mem_limit": 30,
+         "region": "cn-beijing",
+         "time_limit": "2:00:00"
+        }
+       }
+      },
+      "password": "",
+      "program_id": 0
+     }
+    },
+    "resources": {
+     "batch_type": "DpCloudServer",
+     "cpu_per_node": 4,
+     "gpu_per_node": 1,
+     "group_size": 5,
+     "number_node": 1,
+     "queue_name": "GPU"
+    }
+   },
+   "model_devi_command": "lmp -i input.lammps -v restart 0",
+   "model_devi_group_size": 5,
+   "model_devi_machine": {
+    "batch_type": "DpCloudServer",
+    "context_type": "DpCloudServerContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "yfb222333",
+     "input_data": {
+      "backward_files": [],
+      "command": null,
+      "job_name": "dpgen_20210630_job",
+      "job_resources": null,
+      "job_type": "indicate",
+      "log_file": "dp_cloud_server.log",
+      "machine": {
+       "platform": "ali",
+       "resources": {
+        "cpu_num": 4,
+        "disk_size": 100,
+        "gpu_type": "1 * NVIDIA P100",
+        "image_name": "yfb-deepmd-kit-1.2.4-cuda10",
+        "mem_limit": 30,
+        "region": "cn-beijing",
+        "time_limit": "2:00:00"
+       }
+      }
+     },
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "model_devi_resources": {
+    "batch_type": "DpCloudServer",
+    "cpu_per_node": 4,
+    "gpu_per_node": 1,
+    "group_size": 5,
+    "number_node": 1,
+    "queue_name": "GPU"
+   },
+   "train": {
+    "command": "dp",
+    "machine": {
+     "batch_type": "DpCloudServer",
+     "context_type": "DpCloudServerContext",
+     "local_root": "./",
+     "remote_profile": {
+      "email": "yfb222333",
+      "input_data": {
+       "backward_files": [],
+       "command": null,
+       "job_name": "dpgen_20210630_job",
+       "job_resources": null,
+       "job_type": "indicate",
+       "log_file": "dp_cloud_server.log",
+       "machine": {
+        "platform": "ali",
+        "resources": {
+         "cpu_num": 4,
+         "disk_size": 100,
+         "gpu_type": "1 * NVIDIA P100",
+         "image_name": "yfb-deepmd-kit-1.2.4-cuda10",
+         "mem_limit": 30,
+         "region": "cn-beijing",
+         "time_limit": "2:00:00"
+        }
+       }
+      },
+      "password": "",
+      "program_id": 0
+     }
+    },
+    "resources": {
+     "batch_type": "DpCloudServer",
+     "cpu_per_node": 4,
+     "gpu_per_node": 1,
+     "group_size": 1,
+     "number_node": 1,
+     "queue_name": "GPU"
+    }
+   },
+   "train_command": "dp",
+   "train_group_size": 1,
+   "train_machine": {
+    "batch_type": "DpCloudServer",
+    "context_type": "DpCloudServerContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "yfb222333",
+     "input_data": {
+      "backward_files": [],
+      "command": null,
+      "job_name": "dpgen_20210630_job",
+      "job_resources": null,
+      "job_type": "indicate",
+      "log_file": "dp_cloud_server.log",
+      "machine": {
+       "platform": "ali",
+       "resources": {
+        "cpu_num": 4,
+        "disk_size": 100,
+        "gpu_type": "1 * NVIDIA P100",
+        "image_name": "yfb-deepmd-kit-1.2.4-cuda10",
+        "mem_limit": 30,
+        "region": "cn-beijing",
+        "time_limit": "2:00:00"
+       }
+      }
+     },
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "train_resources": {
+    "batch_type": "DpCloudServer",
+    "cpu_per_node": 4,
+    "gpu_per_node": 1,
+    "group_size": 1,
+    "number_node": 1,
+    "queue_name": "GPU"
+   }
+  },
+  "examples/init/abacus/fcc-Al-lcao/machine.json": {
+   "api_version": "1.0",
+   "deepmd_version": "2.0.1",
+   "fp": [
+    {
+     "command": "OMP_NUM_THREADS=1 mpirun -n 8 abacus",
+     "machine": {
+      "batch_type": "Lebesgue",
+      "context_type": "LebesgueContext",
+      "local_root": "./",
+      "remote_profile": {
+       "email": "",
+       "input_data": {
+        "checkpoint_files": "sync_files",
+        "checkpoint_time": 30,
+        "disk_size": 100,
+        "grouped": true,
+        "image_name": "",
+        "job_name": "dpgen_fp_job",
+        "job_type": "indicate",
+        "log_file": "task*/fp.log",
+        "on_demand": 0,
+        "platform": "",
+        "scass_type": ""
+       },
+       "keep_backup": true,
+       "password": "",
+       "program_id": 0
+      }
+     },
+     "resources": {
+      "group_size": 50,
+      "local_root": "./",
+      "source_list": [
+       ""
+      ]
+     }
+    }
+   ],
+   "fp_command": "OMP_NUM_THREADS=1 mpirun -n 8 abacus",
+   "fp_group_size": 50,
+   "fp_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "",
+     "input_data": {
+      "checkpoint_files": "sync_files",
+      "checkpoint_time": 30,
+      "disk_size": 100,
+      "grouped": true,
+      "image_name": "",
+      "job_name": "dpgen_fp_job",
+      "job_type": "indicate",
+      "log_file": "task*/fp.log",
+      "on_demand": 0,
+      "platform": "",
+      "scass_type": ""
+     },
+     "keep_backup": true,
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "fp_resources": {
+    "group_size": 50,
+    "local_root": "./",
+    "source_list": [
+     ""
+    ]
+   },
+   "model_devi": [
+    {
+     "command": "lmp -i input.lammps -v restart 0",
+     "machine": {
+      "batch_type": "Lebesgue",
+      "context_type": "LebesgueContext",
+      "local_root": "./",
+      "remote_profile": {
+       "email": "",
+       "input_data": {
+        "checkpoint_files": "sync_files",
+        "checkpoint_time": 30,
+        "disk_size": 200,
+        "grouped": true,
+        "image_name": "",
+        "job_name": "dpgen_model_devi_job",
+        "job_type": "indicate",
+        "log_file": "*/model_devi.log",
+        "on_demand": 0,
+        "platform": "",
+        "region": "",
+        "scass_type": ""
+       },
+       "keep_backup": true,
+       "password": "",
+       "program_id": 0
+      }
+     },
+     "resources": {
+      "group_size": 50,
+      "local_root": "./"
+     }
+    }
+   ],
+   "model_devi_command": "lmp -i input.lammps -v restart 0",
+   "model_devi_group_size": 50,
+   "model_devi_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "",
+     "input_data": {
+      "checkpoint_files": "sync_files",
+      "checkpoint_time": 30,
+      "disk_size": 200,
+      "grouped": true,
+      "image_name": "",
+      "job_name": "dpgen_model_devi_job",
+      "job_type": "indicate",
+      "log_file": "*/model_devi.log",
+      "on_demand": 0,
+      "platform": "",
+      "region": "",
+      "scass_type": ""
+     },
+     "keep_backup": true,
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "model_devi_resources": {
+    "group_size": 50,
+    "local_root": "./"
+   },
+   "train": [
+    {
+     "command": "dp",
+     "machine": {
+      "batch_type": "Lebesgue",
+      "context_type": "LebesgueContext",
+      "local_root": "./",
+      "remote_profile": {
+       "email": "",
+       "input_data": {
+        "checkpoint_files": [
+         "00*/checkpoint",
+         "00*/model.ckpt*"
+        ],
+        "checkpoint_time": 30,
+        "disk_size": 200,
+        "grouped": true,
+        "image_name": "",
+        "job_name": "dpgen_train_job",
+        "job_type": "indicate",
+        "log_file": "00*/train.log",
+        "on_demand": 0,
+        "platform": "",
+        "region": "",
+        "scass_type": ""
+       },
+       "keep_backup": true,
+       "password": "",
+       "program_id": 0
+      }
+     },
+     "resources": {
+      "group_size": 1,
+      "local_root": "./"
+     }
+    }
+   ],
+   "train_command": "dp",
+   "train_group_size": 1,
+   "train_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "",
+     "input_data": {
+      "checkpoint_files": [
+       "00*/checkpoint",
+       "00*/model.ckpt*"
+      ],
+      "checkpoint_time": 30,
+      "disk_size": 200,
+      "grouped": true,
+      "image_name": "",
+      "job_name": "dpgen_train_job",
+      "job_type": "indicate",
+      "log_file": "00*/train.log",
+      "on_demand": 0,
+      "platform": "",
+      "region": "",
+      "scass_type": ""
+     },
+     "keep_backup": true,
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "train_resources": {
+    "group_size": 1,
+    "local_root": "./"
+   }
+  },
+  "examples/init/abacus/fcc-Al-pw/machine.json": {
+   "api_version": "1.0",
+   "deepmd_version": "2.0.1",
+   "fp": [
+    {
+     "command": "OMP_NUM_THREADS=1 mpirun -n 8 abacus",
+     "machine": {
+      "batch_type": "Lebesgue",
+      "context_type": "LebesgueContext",
+      "local_root": "./",
+      "remote_profile": {
+       "email": "",
+       "input_data": {
+        "checkpoint_files": "sync_files",
+        "checkpoint_time": 30,
+        "disk_size": 100,
+        "grouped": true,
+        "image_name": "",
+        "job_name": "dpgen_fp_job",
+        "job_type": "indicate",
+        "log_file": "task*/fp.log",
+        "on_demand": 0,
+        "platform": "",
+        "scass_type": ""
+       },
+       "keep_backup": true,
+       "password": "",
+       "program_id": 0
+      }
+     },
+     "resources": {
+      "group_size": 50,
+      "local_root": "./",
+      "source_list": [
+       ""
+      ]
+     }
+    }
+   ],
+   "fp_command": "OMP_NUM_THREADS=1 mpirun -n 8 abacus",
+   "fp_group_size": 50,
+   "fp_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "",
+     "input_data": {
+      "checkpoint_files": "sync_files",
+      "checkpoint_time": 30,
+      "disk_size": 100,
+      "grouped": true,
+      "image_name": "",
+      "job_name": "dpgen_fp_job",
+      "job_type": "indicate",
+      "log_file": "task*/fp.log",
+      "on_demand": 0,
+      "platform": "",
+      "scass_type": ""
+     },
+     "keep_backup": true,
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "fp_resources": {
+    "group_size": 50,
+    "local_root": "./",
+    "source_list": [
+     ""
+    ]
+   },
+   "model_devi": [
+    {
+     "command": "lmp -i input.lammps -v restart 0",
+     "machine": {
+      "batch_type": "Lebesgue",
+      "context_type": "LebesgueContext",
+      "local_root": "./",
+      "remote_profile": {
+       "email": "",
+       "input_data": {
+        "checkpoint_files": "sync_files",
+        "checkpoint_time": 30,
+        "disk_size": 200,
+        "grouped": true,
+        "image_name": "",
+        "job_name": "dpgen_model_devi_job",
+        "job_type": "indicate",
+        "log_file": "*/model_devi.log",
+        "on_demand": 0,
+        "platform": "",
+        "region": "",
+        "scass_type": ""
+       },
+       "keep_backup": true,
+       "password": "",
+       "program_id": 0
+      }
+     },
+     "resources": {
+      "group_size": 50,
+      "local_root": "./"
+     }
+    }
+   ],
+   "model_devi_command": "lmp -i input.lammps -v restart 0",
+   "model_devi_group_size": 50,
+   "model_devi_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "",
+     "input_data": {
+      "checkpoint_files": "sync_files",
+      "checkpoint_time": 30,
+      "disk_size": 200,
+      "grouped": true,
+      "image_name": "",
+      "job_name": "dpgen_model_devi_job",
+      "job_type": "indicate",
+      "log_file": "*/model_devi.log",
+      "on_demand": 0,
+      "platform": "",
+      "region": "",
+      "scass_type": ""
+     },
+     "keep_backup": true,
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "model_devi_resources": {
+    "group_size": 50,
+    "local_root": "./"
+   },
+   "train": [
+    {
+     "command": "dp",
+     "machine": {
+      "batch_type": "Lebesgue",
+      "context_type": "LebesgueContext",
+      "local_root": "./",
+      "remote_profile": {
+       "email": "",
+       "input_data": {
+        "checkpoint_files": [
+         "00*/checkpoint",
+         "00*/model.ckpt*"
+        ],
+        "checkpoint_time": 30,
+        "disk_size": 200,
+        "grouped": true,
+        "image_name": "",
+        "job_name": "dpgen_train_job",
+        "job_type": "indicate",
+        "log_file": "00*/train.log",
+        "on_demand": 0,
+        "platform": "",
+        "region": "",
+        "scass_type": ""
+       },
+       "keep_backup": true,
+       "password": "",
+       "program_id": 0
+      }
+     },
+     "resources": {
+      "group_size": 1,
+      "local_root": "./"
+     }
+    }
+   ],
+   "train_command": "dp",
+   "train_group_size": 1,
+   "train_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "",
+     "input_data": {
+      "checkpoint_files": [
+       "00*/checkpoint",
+       "00*/model.ckpt*"
+      ],
+      "checkpoint_time": 30,
+      "disk_size": 200,
+      "grouped": true,
+      "image_name": "",
+      "job_name": "dpgen_train_job",
+      "job_type": "indicate",
+      "log_file": "00*/train.log",
+      "on_demand": 0,
+      "platform": "",
+      "region": "",
+      "scass_type": ""
+     },
+     "keep_backup": true,
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "train_resources": {
+    "group_size": 1,
+    "local_root": "./"
+   }
+  },
+  "examples/machine/DeePMD-kit-1.0/machine-local-4GPU.json": {
+   "_comment1": "This is an example of DP-GEN on Local device running with 4 GPUs",
+   "_comment2": "Last updated on 2021.5.9 for DP-GEN 0.9.2 by Ke XU",
+   "api_version": "1.0",
+   "fp": {
+    "command": "mpirun -n 16 vasp_std || :",
+    "machine": {
+     "batch_type": "shell",
+     "context_type": "local",
+     "local_root": "./",
+     "remote_root": "/tmp/dpwork"
+    },
+    "resources": {
+     "_comment12": "Load the intel compiler.",
+     "_comment13": "This will generate export PATH=/home/user/Soft/VASP/vasp.5.4.4-allbak/bin:$PATH in scripts;",
+     "batch_type": "shell",
+     "cpu_per_node": 16,
+     "envs": {
+      "PATH": "/home/user/Soft/VASP/vasp.5.4.4-allbak/bin:$PATH"
+     },
+     "gpu_per_node": 1,
+     "group_size": 1,
+     "kwargs": {},
+     "number_node": 1,
+     "queue_name": "",
+     "source_list": [
+      "/opt/intel/parallel_studio_xe_2020/psxevars.sh"
+     ]
+    }
+   },
+   "fp_command": "mpirun -n 16 vasp_std || :",
+   "fp_group_size": 1,
+   "fp_machine": {
+    "batch_type": "shell",
+    "context_type": "local",
+    "local_root": "./",
+    "remote_root": "/tmp/dpwork"
+   },
+   "fp_resources": {
+    "_comment12": "Load the intel compiler.",
+    "_comment13": "This will generate export PATH=/home/user/Soft/VASP/vasp.5.4.4-allbak/bin:$PATH in scripts;",
+    "batch_type": "shell",
+    "cpu_per_node": 16,
+    "envs": {
+     "PATH": "/home/user/Soft/VASP/vasp.5.4.4-allbak/bin:$PATH"
+    },
+    "gpu_per_node": 1,
+    "group_size": 1,
+    "kwargs": {},
+    "number_node": 1,
+    "queue_name": "",
+    "source_list": [
+     "/opt/intel/parallel_studio_xe_2020/psxevars.sh"
+    ]
+   },
+   "model_devi": {
+    "command": "/home/user/Soft/Deepmd/lammps-stable_29Oct2020/src/lmp_mpi",
+    "machine": {
+     "batch_type": "shell",
+     "context_type": "local",
+     "local_root": "./",
+     "remote_root": "/tmp/dpwork"
+    },
+    "resources": {
+     "batch_type": "shell",
+     "cpu_per_node": 4,
+     "gpu_per_node": 0,
+     "group_size": 4,
+     "kwargs": {},
+     "module_list": [],
+     "number_node": 1,
+     "para_deg": 4,
+     "queue_name": "",
+     "source_list": [],
+     "strategy": {
+      "if_cuda_multi_devices": true
+     }
+    }
+   },
+   "model_devi_command": "/home/user/Soft/Deepmd/lammps-stable_29Oct2020/src/lmp_mpi",
+   "model_devi_group_size": 4,
+   "model_devi_machine": {
+    "batch_type": "shell",
+    "context_type": "local",
+    "local_root": "./",
+    "remote_root": "/tmp/dpwork"
+   },
+   "model_devi_resources": {
+    "batch_type": "shell",
+    "cpu_per_node": 4,
+    "gpu_per_node": 0,
+    "group_size": 4,
+    "kwargs": {},
+    "module_list": [],
+    "number_node": 1,
+    "para_deg": 4,
+    "queue_name": "",
+    "source_list": [],
+    "strategy": {
+     "if_cuda_multi_devices": true
+    }
+   },
+   "train": {
+    "_comment3": "Specify the installed path of DeePMD-kit",
+    "_comment4": "Specify machine settings",
+    "command": "/home/user/anaconda3/bin/dp",
+    "machine": {
+     "_comment5": "Supported batches include slurm, pbs, shell, lsf.",
+     "batch_type": "shell",
+     "context_type": "local",
+     "local_root": "./",
+     "remote_root": "/tmp/dpwork"
+    },
+    "resources": {
+     "_comment10": "If you choose to run with multiple GPUs simultaneously, just ignore numb_gpu.",
+     "_comment6": "Environment to be activated. This will generate source xxx/psxevars.sh in scripts. ",
+     "_comment7": "DP-GEN will put 4 tasks together in one submitting script.",
+     "_comment8": "The number of nodes.",
+     "_comment9": "The number of CPUs.",
+     "batch_type": "shell",
+     "cpu_per_node": 4,
+     "gpu_per_node": 0,
+     "group_size": 4,
+     "kwargs": {},
+     "module_list": [],
+     "number_node": 1,
+     "para_deg": 4,
+     "queue_name": "",
+     "source_list": [
+      "/opt/intel/parallel_studio_xe_2020/psxevars.sh"
+     ],
+     "strategy": {
+      "_comment11": "Allow the multi-GPU task running.",
+      "if_cuda_multi_devices": true
+     }
+    }
+   },
+   "train__comment3": "Specify the installed path of DeePMD-kit",
+   "train__comment4": "Specify machine settings",
+   "train_command": "/home/user/anaconda3/bin/dp",
+   "train_group_size": 4,
+   "train_machine": {
+    "_comment5": "Supported batches include slurm, pbs, shell, lsf.",
+    "batch_type": "shell",
+    "context_type": "local",
+    "local_root": "./",
+    "remote_root": "/tmp/dpwork"
+   },
+   "train_resources": {
+    "_comment10": "If you choose to run with multiple GPUs simultaneously, just ignore numb_gpu.",
+    "_comment6": "Environment to be activated. This will generate source xxx/psxevars.sh in scripts. ",
+    "_comment7": "DP-GEN will put 4 tasks together in one submitting script.",
+    "_comment8": "The number of nodes.",
+    "_comment9": "The number of CPUs.",
+    "batch_type": "shell",
+    "cpu_per_node": 4,
+    "gpu_per_node": 0,
+    "group_size": 4,
+    "kwargs": {},
+    "module_list": [],
+    "number_node": 1,
+    "para_deg": 4,
+    "queue_name": "",
+    "source_list": [
+     "/opt/intel/parallel_studio_xe_2020/psxevars.sh"
+    ],
+    "strategy": {
+     "_comment11": "Allow the multi-GPU task running.",
+     "if_cuda_multi_devices": true
+    }
+   }
+  },
+  "examples/machine/DeePMD-kit-1.x/machine-local.json": {
+   "api_version": "1.0",
+   "fp": {
+    "_comment4": "fp on localhost",
+    "command": "mpirun -n 4 /home/wanghan/local/bin/vasp_std",
+    "machine": {
+     "batch_type": "shell",
+     "context_type": "local",
+     "local_root": "./",
+     "remote_root": "/home/wanghan/tmp/subs/"
+    },
+    "resources": {
+     "_comment5": "that's all",
+     "batch_type": "shell",
+     "cpu_per_node": 4,
+     "gpu_per_node": 1,
+     "group_size": 2,
+     "kwargs": {},
+     "module_list": [
+      "mpi"
+     ],
+     "number_node": 1,
+     "queue_name": ""
+    }
+   },
+   "fp__comment4": "fp on localhost",
+   "fp_command": "mpirun -n 4 /home/wanghan/local/bin/vasp_std",
+   "fp_group_size": 2,
+   "fp_machine": {
+    "batch_type": "shell",
+    "context_type": "local",
+    "local_root": "./",
+    "remote_root": "/home/wanghan/tmp/subs/"
+   },
+   "fp_resources": {
+    "_comment5": "that's all",
+    "batch_type": "shell",
+    "cpu_per_node": 4,
+    "gpu_per_node": 1,
+    "group_size": 2,
+    "kwargs": {},
+    "module_list": [
+     "mpi"
+    ],
+    "number_node": 1,
+    "queue_name": ""
+   },
+   "model_devi": {
+    "_comment2": "model devi on localhost",
+    "command": "/home/wanghan/local/bin/lmp_mpi_010",
+    "machine": {
+     "_comment3": "If lazy_local, calculations are done directly in current folders.",
+     "batch_type": "shell",
+     "context_type": "lazylocal",
+     "local_root": "./"
+    },
+    "resources": {
+     "batch_type": "shell",
+     "cpu_per_node": 1,
+     "gpu_per_node": 1,
+     "group_size": 5,
+     "kwargs": {},
+     "number_node": 1,
+     "queue_name": ""
+    }
+   },
+   "model_devi__comment2": "model devi on localhost",
+   "model_devi_command": "/home/wanghan/local/bin/lmp_mpi_010",
+   "model_devi_group_size": 5,
+   "model_devi_machine": {
+    "_comment3": "If lazy_local, calculations are done directly in current folders.",
+    "batch_type": "shell",
+    "context_type": "lazylocal",
+    "local_root": "./"
+   },
+   "model_devi_resources": {
+    "batch_type": "shell",
+    "cpu_per_node": 1,
+    "gpu_per_node": 1,
+    "group_size": 5,
+    "kwargs": {},
+    "number_node": 1,
+    "queue_name": ""
+   },
+   "train": {
+    "_comment1": "training on localhost",
+    "command": "/home/wanghan/local/deepmd/1.*/dp",
+    "machine": {
+     "batch_type": "shell",
+     "context_type": "local",
+     "local_root": "./",
+     "remote_root": "/home/wanghan/tmp/subs/"
+    },
+    "resources": {
+     "batch_type": "shell",
+     "cpu_per_node": 1,
+     "envs": {},
+     "gpu_per_node": 1,
+     "group_size": 1,
+     "kwargs": {},
+     "number_node": 1,
+     "queue_name": ""
+    }
+   },
+   "train__comment1": "training on localhost",
+   "train_command": "/home/wanghan/local/deepmd/1.*/dp",
+   "train_group_size": 1,
+   "train_machine": {
+    "batch_type": "shell",
+    "context_type": "local",
+    "local_root": "./",
+    "remote_root": "/home/wanghan/tmp/subs/"
+   },
+   "train_resources": {
+    "batch_type": "shell",
+    "cpu_per_node": 1,
+    "envs": {},
+    "gpu_per_node": 1,
+    "group_size": 1,
+    "kwargs": {},
+    "number_node": 1,
+    "queue_name": ""
+   }
+  },
+  "examples/machine/DeePMD-kit-1.x/machine-lsf-slurm-cp2k.json": {
+   "api_version": "1.0",
+   "fp": {
+    "command": "mpirun -n 32 cp2k.popt -i input.inp",
+    "machine": {
+     "batch_type": "lsf",
+     "context_type": "ssh",
+     "local_root": "./",
+     "remote_profile": {
+      "hostname": "localhost",
+      "port": 6666,
+      "username": "ybzhuang"
+     },
+     "remote_root": "/data/ybzhuang/methane-dpgen/dpgen-tutorial-2020-08-23/dpgen-tutorial-mathane/workpath"
+    },
+    "resources": {
+     "batch_type": "lsf",
+     "cpu_per_node": 32,
+     "custom_flags": [
+      "#BSUB -W 12:00:00"
+     ],
+     "gpu_per_node": 1,
+     "group_size": 50,
+     "kwargs": {},
+     "module_list": [
+      "intel/17.5.239",
+      "mpi/intel/2017.5.239",
+      "gcc/5.5.0",
+      "cp2k/7.1"
+     ],
+     "number_node": 1,
+     "queue_name": "53-medium",
+     "source_list": []
+    }
+   },
+   "fp_command": "mpirun -n 32 cp2k.popt -i input.inp",
+   "fp_group_size": 50,
+   "fp_machine": {
+    "batch_type": "lsf",
+    "context_type": "ssh",
+    "local_root": "./",
+    "remote_profile": {
+     "hostname": "localhost",
+     "port": 6666,
+     "username": "ybzhuang"
+    },
+    "remote_root": "/data/ybzhuang/methane-dpgen/dpgen-tutorial-2020-08-23/dpgen-tutorial-mathane/workpath"
+   },
+   "fp_resources": {
+    "batch_type": "lsf",
+    "cpu_per_node": 32,
+    "custom_flags": [
+     "#BSUB -W 12:00:00"
+    ],
+    "gpu_per_node": 1,
+    "group_size": 50,
+    "kwargs": {},
+    "module_list": [
+     "intel/17.5.239",
+     "mpi/intel/2017.5.239",
+     "gcc/5.5.0",
+     "cp2k/7.1"
+    ],
+    "number_node": 1,
+    "queue_name": "53-medium",
+    "source_list": []
+   },
+   "model_devi": {
+    "command": "lmp_mpi",
+    "machine": {
+     "batch_type": "slurm",
+     "context_type": "ssh",
+     "local_root": "./",
+     "remote_profile": {
+      "hostname": "210.34.15.205",
+      "port": 22,
+      "username": "ybzhuang"
+     },
+     "remote_root": "/home/ybzhuang/workdir"
+    },
+    "resources": {
+     "batch_type": "slurm",
+     "cpu_per_node": 1,
+     "custom_flags": [
+      "#SBATCH -t 96:0:0"
+     ],
+     "gpu_per_node": 1,
+     "group_size": 5,
+     "kwargs": {},
+     "module_list": [
+      "deepmd/1.2"
+     ],
+     "number_node": 1,
+     "queue_name": "emergency",
+     "source_list": [],
+     "wait_time": 60
+    }
+   },
+   "model_devi_command": "lmp_mpi",
+   "model_devi_group_size": 5,
+   "model_devi_machine": {
+    "batch_type": "slurm",
+    "context_type": "ssh",
+    "local_root": "./",
+    "remote_profile": {
+     "hostname": "210.34.15.205",
+     "port": 22,
+     "username": "ybzhuang"
+    },
+    "remote_root": "/home/ybzhuang/workdir"
+   },
+   "model_devi_resources": {
+    "batch_type": "slurm",
+    "cpu_per_node": 1,
+    "custom_flags": [
+     "#SBATCH -t 96:0:0"
+    ],
+    "gpu_per_node": 1,
+    "group_size": 5,
+    "kwargs": {},
+    "module_list": [
+     "deepmd/1.2"
+    ],
+    "number_node": 1,
+    "queue_name": "emergency",
+    "source_list": [],
+    "wait_time": 60
+   },
+   "train": {
+    "command": "/share/apps/deepmd/compress/bin/python3.8-m deepmd",
+    "machine": {
+     "batch_type": "slurm",
+     "context_type": "ssh",
+     "local_root": "./",
+     "remote_profile": {
+      "hostname": "210.34.15.205",
+      "port": 22,
+      "username": "ybzhuang"
+     },
+     "remote_root": "/home/ybzhuang/workdir"
+    },
+    "resources": {
+     "batch_type": "slurm",
+     "cpu_per_node": 1,
+     "custom_flags": [
+      "#SBATCH -t 96:0:0"
+     ],
+     "gpu_per_node": 1,
+     "group_size": 1,
+     "kwargs": {},
+     "module_list": [
+      "deepmd/1.2"
+     ],
+     "number_node": 1,
+     "queue_name": "emergency",
+     "source_list": [],
+     "wait_time": 60
+    }
+   },
+   "train_command": "/share/apps/deepmd/compress/bin/python3.8-m deepmd",
+   "train_group_size": 1,
+   "train_machine": {
+    "batch_type": "slurm",
+    "context_type": "ssh",
+    "local_root": "./",
+    "remote_profile": {
+     "hostname": "210.34.15.205",
+     "port": 22,
+     "username": "ybzhuang"
+    },
+    "remote_root": "/home/ybzhuang/workdir"
+   },
+   "train_resources": {
+    "batch_type": "slurm",
+    "cpu_per_node": 1,
+    "custom_flags": [
+     "#SBATCH -t 96:0:0"
+    ],
+    "gpu_per_node": 1,
+    "group_size": 1,
+    "kwargs": {},
+    "module_list": [
+     "deepmd/1.2"
+    ],
+    "number_node": 1,
+    "queue_name": "emergency",
+    "source_list": [],
+    "wait_time": 60
+   }
+  },
+  "examples/machine/DeePMD-kit-1.x/machine-pbs-gaussian.json": {
+   "api_version": "1.0",
+   "fp": {
+    "command": "/public/home/tzhu/g16/g16 < input || :",
+    "machine": {
+     "batch_type": "pbs",
+     "context_type": "ssh",
+     "local_root": "./",
+     "remote_profile": {
+      "hostname": "xxx.xxx.xxx.xxx",
+      "port": 2323,
+      "username": "tzhu"
+     },
+     "remote_root": "/public/home/tzhu/jzzeng/dpgen_workdir"
+    },
+    "resources": {
+     "batch_type": "pbs",
+     "cpu_per_node": 28,
+     "custom_flags": [
+      "#PBS -l walltime=10:00:00"
+     ],
+     "gpu_per_node": 1,
+     "group_size": 1,
+     "kwargs": {},
+     "number_node": 1,
+     "queue_name": "small"
+    }
+   },
+   "fp_command": "/public/home/tzhu/g16/g16 < input || :",
+   "fp_group_size": 1,
+   "fp_machine": {
+    "batch_type": "pbs",
+    "context_type": "ssh",
+    "local_root": "./",
+    "remote_profile": {
+     "hostname": "xxx.xxx.xxx.xxx",
+     "port": 2323,
+     "username": "tzhu"
+    },
+    "remote_root": "/public/home/tzhu/jzzeng/dpgen_workdir"
+   },
+   "fp_resources": {
+    "batch_type": "pbs",
+    "cpu_per_node": 28,
+    "custom_flags": [
+     "#PBS -l walltime=10:00:00"
+    ],
+    "gpu_per_node": 1,
+    "group_size": 1,
+    "kwargs": {},
+    "number_node": 1,
+    "queue_name": "small"
+   },
+   "model_devi": {
+    "command": "mpirun -n 0 /gpfs/home/tzhu/lammps-stable_5Jun2019/src/lmp_intel_cpu_intelmpi -pk intel 0 omp 2",
+    "machine": {
+     "batch_type": "lsf",
+     "context_type": "ssh",
+     "local_root": "./",
+     "remote_profile": {
+      "hostname": "xxx.xxx.xxx.xxx",
+      "port": 22,
+      "username": "tzhu"
+     },
+     "remote_root": "/gpfs/home/tzhu/jzzeng/dpgen_workdir"
+    },
+    "resources": {
+     "batch_type": "lsf",
+     "cpu_per_node": 0,
+     "envs": {
+      "KMP_BLOCKTIME": 0
+     },
+     "gpu_per_node": 1,
+     "group_size": 1,
+     "kwargs": {},
+     "number_node": 1,
+     "queue_name": "newgpu",
+     "source_list": [
+      "activate deepmd"
+     ]
+    }
+   },
+   "model_devi_command": "mpirun -n 0 /gpfs/home/tzhu/lammps-stable_5Jun2019/src/lmp_intel_cpu_intelmpi -pk intel 0 omp 2",
+   "model_devi_group_size": 1,
+   "model_devi_machine": {
+    "batch_type": "lsf",
+    "context_type": "ssh",
+    "local_root": "./",
+    "remote_profile": {
+     "hostname": "xxx.xxx.xxx.xxx",
+     "port": 22,
+     "username": "tzhu"
+    },
+    "remote_root": "/gpfs/home/tzhu/jzzeng/dpgen_workdir"
+   },
+   "model_devi_resources": {
+    "batch_type": "lsf",
+    "cpu_per_node": 0,
+    "envs": {
+     "KMP_BLOCKTIME": 0
+    },
+    "gpu_per_node": 1,
+    "group_size": 1,
+    "kwargs": {},
+    "number_node": 1,
+    "queue_name": "newgpu",
+    "source_list": [
+     "activate deepmd"
+    ]
+   },
+   "train": {
+    "command": "/gpfs/home/tzhu/anaconda3/envs/python3.6/bin/dp",
+    "machine": {
+     "batch_type": "lsf",
+     "context_type": "ssh",
+     "local_root": "./",
+     "remote_profile": {
+      "hostname": "xxx.xxx.xxx.xxx",
+      "port": 22,
+      "username": "tzhu"
+     },
+     "remote_root": "/gpfs/home/tzhu/jzzeng/dpgen_workdir"
+    },
+    "resources": {
+     "batch_type": "lsf",
+     "cpu_per_node": 0,
+     "envs": {
+      "KMP_AFFINITY": "granularity=fine,verbose,compact,1,0",
+      "KMP_BLOCKTIME": 0
+     },
+     "gpu_per_node": 1,
+     "group_size": 1,
+     "kwargs": {},
+     "number_node": 1,
+     "queue_name": "newgpu",
+     "source_list": [
+      "activate deepmd"
+     ]
+    }
+   },
+   "train_command": "/gpfs/home/tzhu/anaconda3/envs/python3.6/bin/dp",
+   "train_group_size": 1,
+   "train_machine": {
+    "batch_type": "lsf",
+    "context_type": "ssh",
+    "local_root": "./",
+    "remote_profile": {
+     "hostname": "xxx.xxx.xxx.xxx",
+     "port": 22,
+     "username": "tzhu"
+    },
+    "remote_root": "/gpfs/home/tzhu/jzzeng/dpgen_workdir"
+   },
+   "train_resources": {
+    "batch_type": "lsf",
+    "cpu_per_node": 0,
+    "envs": {
+     "KMP_AFFINITY": "granularity=fine,verbose,compact,1,0",
+     "KMP_BLOCKTIME": 0
+    },
+    "gpu_per_node": 1,
+    "group_size": 1,
+    "kwargs": {},
+    "number_node": 1,
+    "queue_name": "newgpu",
+    "source_list": [
+     "activate deepmd"
+    ]
+   }
+  },
+  "examples/machine/DeePMD-kit-1.x/machine-slurm-qe.json": {
+   "_comment1": "Last updated on 2021.4.30 for DP-GEN 0.9.2 by Yuzhi Zhang",
+   "api_version": "1.0",
+   "fp": {
+    "command": "mpirun -n 8 /gpfs/share/home/1600017784/yuzhi/soft/QE-mpi/PW/src/pw.x < input",
+    "machine": {
+     "batch_type": "slurm",
+     "context_type": "ssh",
+     "local_root": "./",
+     "remote_profile": {
+      "hostname": "xxx.xxx.xxx.xxx",
+      "port": 22,
+      "username": "USERNAME"
+     },
+     "remote_root": "PATH_TO_WORK"
+    },
+    "resources": {
+     "batch_type": "slurm",
+     "cpu_per_node": 8,
+     "custom_flags": [
+      "#SBATCH -t 120:0:0"
+     ],
+     "gpu_per_node": 0,
+     "group_size": 1,
+     "kwargs": {},
+     "module_list": [
+      "mpich/3.2.1-intel-2017.1"
+     ],
+     "number_node": 1,
+     "queue_name": "C032M0128G",
+     "source_list": []
+    }
+   },
+   "fp_command": "mpirun -n 8 /gpfs/share/home/1600017784/yuzhi/soft/QE-mpi/PW/src/pw.x < input",
+   "fp_group_size": 1,
+   "fp_machine": {
+    "batch_type": "slurm",
+    "context_type": "ssh",
+    "local_root": "./",
+    "remote_profile": {
+     "hostname": "xxx.xxx.xxx.xxx",
+     "port": 22,
+     "username": "USERNAME"
+    },
+    "remote_root": "PATH_TO_WORK"
+   },
+   "fp_resources": {
+    "batch_type": "slurm",
+    "cpu_per_node": 8,
+    "custom_flags": [
+     "#SBATCH -t 120:0:0"
+    ],
+    "gpu_per_node": 0,
+    "group_size": 1,
+    "kwargs": {},
+    "module_list": [
+     "mpich/3.2.1-intel-2017.1"
+    ],
+    "number_node": 1,
+    "queue_name": "C032M0128G",
+    "source_list": []
+   },
+   "model_devi": {
+    "command": "lmp_serial",
+    "machine": {
+     "batch_type": "slurm",
+     "context_type": "ssh",
+     "local_root": "./",
+     "remote_profile": {
+      "hostname": "localhost",
+      "port": 22,
+      "username": "USERNAME"
+     },
+     "remote_root": "PATH_TO_WORK"
+    },
+    "resources": {
+     "_comment13": "DP-GEN will put 5 tasks together in one submitting script.",
+     "batch_type": "slurm",
+     "cpu_per_node": 4,
+     "custom_flags": [
+      "#SBATCH -t 23:0:0",
+      "#SBATCH --mem=16G",
+      "#SBATCH --exclude="
+     ],
+     "gpu_per_node": 1,
+     "group_size": 5,
+     "kwargs": {},
+     "module_list": [],
+     "number_node": 1,
+     "queue_name": "all",
+     "source_list": [
+      "PATH/lmp_new.env"
+     ]
+    }
+   },
+   "model_devi_command": "lmp_serial",
+   "model_devi_group_size": 5,
+   "model_devi_machine": {
+    "batch_type": "slurm",
+    "context_type": "ssh",
+    "local_root": "./",
+    "remote_profile": {
+     "hostname": "localhost",
+     "port": 22,
+     "username": "USERNAME"
+    },
+    "remote_root": "PATH_TO_WORK"
+   },
+   "model_devi_resources": {
+    "_comment13": "DP-GEN will put 5 tasks together in one submitting script.",
+    "batch_type": "slurm",
+    "cpu_per_node": 4,
+    "custom_flags": [
+     "#SBATCH -t 23:0:0",
+     "#SBATCH --mem=16G",
+     "#SBATCH --exclude="
+    ],
+    "gpu_per_node": 1,
+    "group_size": 5,
+    "kwargs": {},
+    "module_list": [],
+    "number_node": 1,
+    "queue_name": "all",
+    "source_list": [
+     "PATH/lmp_new.env"
+    ]
+   },
+   "train": {
+    "_comment2": "Specify the installed path of DeePMD-kit",
+    "_comment3": "Specify machine settings",
+    "command": "PATH_TO_DEEPMD/dp",
+    "machine": {
+     "_comment6": "You should alwasy make sure that directory of work_path exits. ",
+     "batch_type": "slurm",
+     "context_type": "ssh",
+     "local_root": "./",
+     "remote_profile": {
+      "_comment4": "The port for connection, most common settings is 22",
+      "_comment5": "Specify your username.",
+      "hostname": "localhost",
+      "port": 22,
+      "username": "USERNAME"
+     },
+     "remote_root": "PATH_TO_WORK"
+    },
+    "resources": {
+     "_comment10": "The number of nodes. This will generate #SBATCH -N 1 in your script. ",
+     "_comment11": "The number of CPUs. #SBATCH -n 4",
+     "_comment12": "The number of GPU cards. #SBATCH --gres=gpu:1",
+     "_comment7": "Environment to be activated. This will generate source PATH/train_new.env . ",
+     "_comment8": " Module is a common tools on HPC clustes to manage softwares for multiple users.",
+     "_comment9": "Modules to be loaded. This will generate module load intel",
+     "batch_type": "slurm",
+     "cpu_per_node": 4,
+     "custom_flags": [
+      "#SBATCH -t 23:0:0",
+      "#SBATCH --mem=16G",
+      "#SBATCH --exclude=gpu06,gpu07"
+     ],
+     "gpu_per_node": 1,
+     "group_size": 1,
+     "kwargs": {},
+     "module_list": [
+      "intel"
+     ],
+     "number_node": 1,
+     "queue_name": "all",
+     "source_list": [
+      "PATH/train_new.env"
+     ]
+    }
+   },
+   "train__comment2": "Specify the installed path of DeePMD-kit",
+   "train__comment3": "Specify machine settings",
+   "train_command": "PATH_TO_DEEPMD/dp",
+   "train_group_size": 1,
+   "train_machine": {
+    "_comment6": "You should alwasy make sure that directory of work_path exits. ",
+    "batch_type": "slurm",
+    "context_type": "ssh",
+    "local_root": "./",
+    "remote_profile": {
+     "_comment4": "The port for connection, most common settings is 22",
+     "_comment5": "Specify your username.",
+     "hostname": "localhost",
+     "port": 22,
+     "username": "USERNAME"
+    },
+    "remote_root": "PATH_TO_WORK"
+   },
+   "train_resources": {
+    "_comment10": "The number of nodes. This will generate #SBATCH -N 1 in your script. ",
+    "_comment11": "The number of CPUs. #SBATCH -n 4",
+    "_comment12": "The number of GPU cards. #SBATCH --gres=gpu:1",
+    "_comment7": "Environment to be activated. This will generate source PATH/train_new.env . ",
+    "_comment8": " Module is a common tools on HPC clustes to manage softwares for multiple users.",
+    "_comment9": "Modules to be loaded. This will generate module load intel",
+    "batch_type": "slurm",
+    "cpu_per_node": 4,
+    "custom_flags": [
+     "#SBATCH -t 23:0:0",
+     "#SBATCH --mem=16G",
+     "#SBATCH --exclude=gpu06,gpu07"
+    ],
+    "gpu_per_node": 1,
+    "group_size": 1,
+    "kwargs": {},
+    "module_list": [
+     "intel"
+    ],
+    "number_node": 1,
+    "queue_name": "all",
+    "source_list": [
+     "PATH/train_new.env"
+    ]
+   }
+  },
+  "examples/run/ch4/machine.json": {
+   "_comment11": " that's all ",
+   "_comment3": "model_devi on localhost",
+   "_comment5": " if use GPU, numb_nodes(nn) should always be 1 ",
+   "_comment6": " if numb_nodes(nn) = 1 multi-threading rather than mpi is assumed",
+   "_comment8": "fp on localhost ",
+   "deepmd_path": "/sharedext4/local/deepmd-kit-0.12.4/",
+   "fp_command": "/sharedext4/vasp/vasp.5.4.4/bin/vasp_std",
+   "fp_group_size": 1,
+   "fp_machine": {
+    "_comment9": "that's all",
+    "hostname": "localhost",
+    "machine_type": "slurm",
+    "port": 22,
+    "username": "root",
+    "work_path": "/sharedext4/generator/example/deep.gen/generator/ch4/"
+   },
+   "fp_resources": {
+    "_comment10": "that's all",
+    "exclude_list": [],
+    "module_list": [],
+    "numb_gpu": 0,
+    "numb_node": 1,
+    "partition": "GPU-All",
+    "source_list": [
+     "/sharedext4/softwares/source/vasp_cpu.activate"
+    ],
+    "task_per_node": 1,
+    "time_limit": "1:0:0",
+    "with_mpi": 1
+   },
+   "model_devi_command": "/sharedext4/softwares/lammps/bin/lmp_serial",
+   "model_devi_group_size": 1,
+   "model_devi_machine": {
+    "_comment4": "that's all",
+    "hostname": "localhost",
+    "machine_type": "slurm",
+    "port": 22,
+    "username": "root",
+    "work_path": "/sharedext4/generator/example/deep.gen/generator/ch4/"
+   },
+   "model_devi_resources": {
+    "_comment7": "that's all",
+    "mem_limit": 32,
+    "module_list": [],
+    "numb_gpu": 0,
+    "numb_node": 1,
+    "partition": "GPU-All",
+    "source_list": [
+     "/sharedext4/local/deepmd-kit-0.12.4/bin/lammps.activate"
+    ],
+    "task_per_node": 1,
+    "time_limit": "19:0:0"
+   },
+   "train_machine": {
+    "_comment1": "that's all",
+    "hostname": "localhost",
+    "machine_type": "slurm",
+    "port": 22,
+    "username": "root",
+    "work_path": "/sharedext4/generator/example/deep.gen/generator/ch4/"
+   },
+   "train_resources": {
+    "_comment2": "that's all",
+    "exclude_list": [],
+    "mem_limit": 32,
+    "module_list": [],
+    "numb_gpu": 1,
+    "numb_node": 1,
+    "partition": "GPU-H",
+    "source_list": [
+     "/sharedext4/local/deepmd-kit-0.12.4/bin/activate"
+    ],
+    "task_per_node": 8,
+    "time_limit": "23:0:0"
+   }
+  },
+  "examples/run/deprecated/dp2.x-lammps-pwmat/machine-slurm-pwmat-single.json": {
+   "fp": [
+    {
+     "command": "mpirun -np 4 PWmat",
+     "group_size": 5,
+     "machine": {
+      "hostname": "mstation",
+      "machine_type": "slurm",
+      "password": "PWmat2019",
+      "port": 22,
+      "username": "test",
+      "work_path": "/home/test/software/dpgen/examples/run/dp-lammps-pwmat/work_fp"
+     },
+     "resources": {
+      "_comment1": "that's All",
+      "exclude_list": [],
+      "module_list": [
+       "cuda/8.0"
+      ],
+      "numb_gpu": 4,
+      "partition": "control",
+      "source_list": [],
+      "task_per_node": 4,
+      "time_limit": "120:0:0",
+      "with_mpi": false
+     }
+    }
+   ],
+   "fp_command": "mpirun -np 4 PWmat",
+   "fp_group_size": 5,
+   "fp_machine": {
+    "hostname": "mstation",
+    "machine_type": "slurm",
+    "password": "PWmat2019",
+    "port": 22,
+    "username": "test",
+    "work_path": "/home/test/software/dpgen/examples/run/dp-lammps-pwmat/work_fp"
+   },
+   "fp_resources": {
+    "_comment1": "that's All",
+    "exclude_list": [],
+    "module_list": [
+     "cuda/8.0"
+    ],
+    "numb_gpu": 4,
+    "partition": "control",
+    "source_list": [],
+    "task_per_node": 4,
+    "time_limit": "120:0:0",
+    "with_mpi": false
+   },
+   "model_devi": [
+    {
+     "command": "srun --mpi=pmi2 lmp_mpi",
+     "group_size": 10,
+     "machine": {
+      "hostname": "mstation",
+      "machine_type": "slurm",
+      "password": "PWmat2019",
+      "port": 22,
+      "username": "test",
+      "work_path": "/home/test/software/dpgen/examples/run/dp-lammps-pwmat/work_model"
+     },
+     "resources": {
+      "exclude_list": [],
+      "module_list": [],
+      "numb_gpu": 4,
+      "numb_node": 1,
+      "partition": "control",
+      "source_list": [
+       "/home/test/software/dpgen/examples/run/dp-lammps-pwmat/train.env"
+      ],
+      "task_per_node": 4,
+      "time_limit": "23:0:0"
+     }
+    }
+   ],
+   "model_devi_command": "srun --mpi=pmi2 lmp_mpi",
+   "model_devi_group_size": 10,
+   "model_devi_machine": {
+    "hostname": "mstation",
+    "machine_type": "slurm",
+    "password": "PWmat2019",
+    "port": 22,
+    "username": "test",
+    "work_path": "/home/test/software/dpgen/examples/run/dp-lammps-pwmat/work_model"
+   },
+   "model_devi_resources": {
+    "exclude_list": [],
+    "module_list": [],
+    "numb_gpu": 4,
+    "numb_node": 1,
+    "partition": "control",
+    "source_list": [
+     "/home/test/software/dpgen/examples/run/dp-lammps-pwmat/train.env"
+    ],
+    "task_per_node": 4,
+    "time_limit": "23:0:0"
+   },
+   "train": [
+    {
+     "deepmd_path": "/home/test/anaconda2/envs/python3/",
+     "machine": {
+      "hostname": "mstation",
+      "machine_type": "slurm",
+      "password": "PWmat2019",
+      "port": 22,
+      "username": "test",
+      "work_path": "/home/test/software/dpgen/examples/run/dp-lammps-pwmat/work_train"
+     },
+     "resources": {
+      "exclude_list": [],
+      "module_list": [],
+      "numb_gpu": 4,
+      "numb_node": 1,
+      "partition": "control",
+      "source_list": [
+       "/home/test/software/dpgen/examples/run/dp-lammps-pwmat/train.env"
+      ],
+      "task_per_node": 4,
+      "time_limit": "23:0:0"
+     }
+    }
+   ],
+   "train_deepmd_path": "/home/test/anaconda2/envs/python3/",
+   "train_group_size": 1,
+   "train_machine": {
+    "hostname": "mstation",
+    "machine_type": "slurm",
+    "password": "PWmat2019",
+    "port": 22,
+    "username": "test",
+    "work_path": "/home/test/software/dpgen/examples/run/dp-lammps-pwmat/work_train"
+   },
+   "train_resources": {
+    "exclude_list": [],
+    "module_list": [],
+    "numb_gpu": 4,
+    "numb_node": 1,
+    "partition": "control",
+    "source_list": [
+     "/home/test/software/dpgen/examples/run/dp-lammps-pwmat/train.env"
+    ],
+    "task_per_node": 4,
+    "time_limit": "23:0:0"
+   }
+  },
+  "examples/run/dp-calypso-vasp/machine.json": {
+   "api_version": "1.0",
+   "deepmd_version": "2.0.1",
+   "fp": [
+    {
+     "command": "mpirun -n 32 /opt/vasp/vasp_std",
+     "machine": {
+      "batch_type": "shell",
+      "context_type": "lazylocal",
+      "local_root": "./",
+      "remote_root": "/home/zhenyu/workplace/dpgen/AA-2400/debug/temp"
+     },
+     "resources": {
+      "cpu_per_node": 12,
+      "custom_flags": [
+       "#PBS -l walltime=200:0:0"
+      ],
+      "gpu_per_node": 0,
+      "group_size": 10,
+      "local_root": "./",
+      "number_node": 1,
+      "queue_name": "C_32_64",
+      "source_list": [
+       "/opt/intel/oneapi/setvars.sh"
+      ]
+     }
+    }
+   ],
+   "fp_command": "mpirun -n 32 /opt/vasp/vasp_std",
+   "fp_group_size": 10,
+   "fp_machine": {
+    "batch_type": "shell",
+    "context_type": "lazylocal",
+    "local_root": "./",
+    "remote_root": "/home/zhenyu/workplace/dpgen/AA-2400/debug/temp"
+   },
+   "fp_resources": {
+    "cpu_per_node": 12,
+    "custom_flags": [
+     "#PBS -l walltime=200:0:0"
+    ],
+    "gpu_per_node": 0,
+    "group_size": 10,
+    "local_root": "./",
+    "number_node": 1,
+    "queue_name": "C_32_64",
+    "source_list": [
+     "/opt/intel/oneapi/setvars.sh"
+    ]
+   },
+   "model_devi": [
+    {
+     "_deepmdkit_python": "with calypso_run_model_devi.py script",
+     "calypso_path": "/home/zhenyu/workplace/dpgen/AA-2400/debug/calypso_input",
+     "command": "",
+     "deepmdkit_python": "/home/zhenyu/soft/deepmd-kit/envs/debug/bin/python",
+     "machine": {
+      "_batch_type": "pbs",
+      "batch_type": "shell",
+      "context_type": "lazylocal",
+      "local_root": "./",
+      "remote_root": "/home/zhenyu/workplace/dpgen/AA-2400/debug/temp"
+     },
+     "resources": {
+      "cpu_per_node": 16,
+      "custom_flags": [
+       "#PBS -l walltime=48:0:0"
+      ],
+      "envs": {
+       "LD_LIBRARY_PATH": "/opt/software/cuda/10.1/lib64:$LD_LIBRARY_PATH"
+      },
+      "gpu_per_node": 1,
+      "group_size": 50,
+      "local_root": "./",
+      "number_node": 1,
+      "queue_name": "T4_16_62"
+     }
+    }
+   ],
+   "model_devi__deepmdkit_python": "with calypso_run_model_devi.py script",
+   "model_devi_calypso_path": "/home/zhenyu/workplace/dpgen/AA-2400/debug/calypso_input",
+   "model_devi_command": "",
+   "model_devi_deepmdkit_python": "/home/zhenyu/soft/deepmd-kit/envs/debug/bin/python",
+   "model_devi_group_size": 50,
+   "model_devi_machine": {
+    "_batch_type": "pbs",
+    "batch_type": "shell",
+    "context_type": "lazylocal",
+    "local_root": "./",
+    "remote_root": "/home/zhenyu/workplace/dpgen/AA-2400/debug/temp"
+   },
+   "model_devi_resources": {
+    "cpu_per_node": 16,
+    "custom_flags": [
+     "#PBS -l walltime=48:0:0"
+    ],
+    "envs": {
+     "LD_LIBRARY_PATH": "/opt/software/cuda/10.1/lib64:$LD_LIBRARY_PATH"
+    },
+    "gpu_per_node": 1,
+    "group_size": 50,
+    "local_root": "./",
+    "number_node": 1,
+    "queue_name": "T4_16_62"
+   },
+   "train": [
+    {
+     "command": "dp",
+     "machine": {
+      "batch_type": "pbs",
+      "context_type": "lazylocal",
+      "local_root": "./"
+     },
+     "resources": {
+      "cpu_per_node": 16,
+      "custom_flags": [
+       "#PBS -l walltime=48:0:0"
+      ],
+      "envs": {
+       "LD_LIBRARY_PATH": "/opt/software/cuda/10.1/lib64:$LD_LIBRARY_PATH"
+      },
+      "gpu_per_node": 1,
+      "group_size": 1,
+      "local_root": "./",
+      "number_node": 1,
+      "queue_name": "T4_16_62"
+     }
+    }
+   ],
+   "train_command": "dp",
+   "train_group_size": 1,
+   "train_machine": {
+    "batch_type": "pbs",
+    "context_type": "lazylocal",
+    "local_root": "./"
+   },
+   "train_resources": {
+    "cpu_per_node": 16,
+    "custom_flags": [
+     "#PBS -l walltime=48:0:0"
+    ],
+    "envs": {
+     "LD_LIBRARY_PATH": "/opt/software/cuda/10.1/lib64:$LD_LIBRARY_PATH"
+    },
+    "gpu_per_node": 1,
+    "group_size": 1,
+    "local_root": "./",
+    "number_node": 1,
+    "queue_name": "T4_16_62"
+   }
+  },
+  "examples/run/dp2.x-lammps-ABACUS-lcao-dpks/methane/machine.json": {
+   "api_version": "1.0",
+   "fp": [
+    {
+     "command": "ABACUS.mpi",
+     "machine": {
+      "batch_type": "PBS",
+      "context_type": "SSHContext",
+      "local_root": "./",
+      "remote_profile": {
+       "hostname": "39.xxx.xx.xx",
+       "username": "user1234"
+      },
+      "remote_root": "/home/user1234/work_path_dpdispatcher_test"
+     },
+     "resources": {
+      "cpu_per_node": 32,
+      "gpu_per_node": 0,
+      "group_size": 1,
+      "number_node": 1,
+      "queue_name": "G_32_128",
+      "source_list": [
+       "~/abacus.env"
+      ]
+     }
+    }
+   ],
+   "fp_command": "ABACUS.mpi",
+   "fp_group_size": 1,
+   "fp_machine": {
+    "batch_type": "PBS",
+    "context_type": "SSHContext",
+    "local_root": "./",
+    "remote_profile": {
+     "hostname": "39.xxx.xx.xx",
+     "username": "user1234"
+    },
+    "remote_root": "/home/user1234/work_path_dpdispatcher_test"
+   },
+   "fp_resources": {
+    "cpu_per_node": 32,
+    "gpu_per_node": 0,
+    "group_size": 1,
+    "number_node": 1,
+    "queue_name": "G_32_128",
+    "source_list": [
+     "~/abacus.env"
+    ]
+   },
+   "model_devi": [
+    {
+     "command": "lmp",
+     "machine": {
+      "batch_type": "PBS",
+      "context_type": "SSHContext",
+      "local_root": "./",
+      "remote_profile": {
+       "hostname": "39.xxx.xx.xx",
+       "username": "user1234"
+      },
+      "remote_root": "/home/user1234/work_path_dpdispatcher_test"
+     },
+     "resources": {
+      "cpu_per_node": 4,
+      "gpu_per_node": 1,
+      "group_size": 5,
+      "number_node": 1,
+      "queue_name": "T4_4_15",
+      "source_list": [
+       "/home/user1234/deepmd.1.2.4.env"
+      ]
+     }
+    }
+   ],
+   "model_devi_command": "lmp",
+   "model_devi_group_size": 5,
+   "model_devi_machine": {
+    "batch_type": "PBS",
+    "context_type": "SSHContext",
+    "local_root": "./",
+    "remote_profile": {
+     "hostname": "39.xxx.xx.xx",
+     "username": "user1234"
+    },
+    "remote_root": "/home/user1234/work_path_dpdispatcher_test"
+   },
+   "model_devi_resources": {
+    "cpu_per_node": 4,
+    "gpu_per_node": 1,
+    "group_size": 5,
+    "number_node": 1,
+    "queue_name": "T4_4_15",
+    "source_list": [
+     "/home/user1234/deepmd.1.2.4.env"
+    ]
+   },
+   "train": [
+    {
+     "command": "dp",
+     "machine": {
+      "batch_type": "PBS",
+      "context_type": "SSHContext",
+      "local_root": "./",
+      "remote_profile": {
+       "hostname": "39.xxx.xx.xx",
+       "username": "user1234"
+      },
+      "remote_root": "/home/user1234/work_path_dpdispatcher_test"
+     },
+     "resources": {
+      "cpu_per_node": 4,
+      "custom_flags": [
+       "#SBATCH --mem=32G"
+      ],
+      "gpu_per_node": 1,
+      "group_size": 1,
+      "number_node": 1,
+      "para_deg": 3,
+      "queue_name": "T4_4_15",
+      "source_list": [
+       "/home/user1234/deepmd.1.2.4.env"
+      ],
+      "strategy": {
+       "if_cuda_multi_devices": true
+      }
+     }
+    }
+   ],
+   "train_command": "dp",
+   "train_group_size": 1,
+   "train_machine": {
+    "batch_type": "PBS",
+    "context_type": "SSHContext",
+    "local_root": "./",
+    "remote_profile": {
+     "hostname": "39.xxx.xx.xx",
+     "username": "user1234"
+    },
+    "remote_root": "/home/user1234/work_path_dpdispatcher_test"
+   },
+   "train_resources": {
+    "cpu_per_node": 4,
+    "custom_flags": [
+     "#SBATCH --mem=32G"
+    ],
+    "gpu_per_node": 1,
+    "group_size": 1,
+    "number_node": 1,
+    "para_deg": 3,
+    "queue_name": "T4_4_15",
+    "source_list": [
+     "/home/user1234/deepmd.1.2.4.env"
+    ],
+    "strategy": {
+     "if_cuda_multi_devices": true
+    }
+   }
+  },
+  "examples/run/dp2.x-lammps-ABACUS-lcao/fcc-al/machine.json": {
+   "api_version": "1.0",
+   "deepmd_version": "2.0.1",
+   "fp": {
+    "command": "OMP_NUM_THREADS=1 mpirun -n 8 abacus",
+    "machine": {
+     "batch_type": "Lebesgue",
+     "context_type": "LebesgueContext",
+     "local_root": "./",
+     "remote_profile": {
+      "email": "",
+      "input_data": {
+       "checkpoint_files": "sync_files",
+       "checkpoint_time": 30,
+       "disk_size": 100,
+       "grouped": true,
+       "image_name": "",
+       "job_name": "dpgen_fp_job",
+       "job_type": "indicate",
+       "log_file": "task*/fp.log",
+       "on_demand": 0,
+       "platform": "",
+       "scass_type": ""
+      },
+      "keep_backup": true,
+      "password": "",
+      "program_id": 0
+     }
+    },
+    "resources": {
+     "batch_type": "Lebesgue",
+     "group_size": 50,
+     "source_list": [
+      ""
+     ]
+    }
+   },
+   "fp_command": "OMP_NUM_THREADS=1 mpirun -n 8 abacus",
+   "fp_group_size": 50,
+   "fp_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "",
+     "input_data": {
+      "checkpoint_files": "sync_files",
+      "checkpoint_time": 30,
+      "disk_size": 100,
+      "grouped": true,
+      "image_name": "",
+      "job_name": "dpgen_fp_job",
+      "job_type": "indicate",
+      "log_file": "task*/fp.log",
+      "on_demand": 0,
+      "platform": "",
+      "scass_type": ""
+     },
+     "keep_backup": true,
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "fp_resources": {
+    "batch_type": "Lebesgue",
+    "group_size": 50,
+    "source_list": [
+     ""
+    ]
+   },
+   "model_devi": {
+    "command": "lmp -i input.lammps -v restart 0",
+    "machine": {
+     "batch_type": "Lebesgue",
+     "context_type": "LebesgueContext",
+     "local_root": "./",
+     "remote_profile": {
+      "email": "",
+      "input_data": {
+       "checkpoint_files": "sync_files",
+       "checkpoint_time": 30,
+       "disk_size": 200,
+       "grouped": true,
+       "image_name": "",
+       "job_name": "dpgen_model_devi_job",
+       "job_type": "indicate",
+       "log_file": "*/model_devi.log",
+       "on_demand": 0,
+       "platform": "",
+       "region": "",
+       "scass_type": ""
+      },
+      "keep_backup": true,
+      "password": "",
+      "program_id": 0
+     }
+    },
+    "resources": {
+     "batch_type": "Lebesgue",
+     "group_size": 50
+    }
+   },
+   "model_devi_command": "lmp -i input.lammps -v restart 0",
+   "model_devi_group_size": 50,
+   "model_devi_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "",
+     "input_data": {
+      "checkpoint_files": "sync_files",
+      "checkpoint_time": 30,
+      "disk_size": 200,
+      "grouped": true,
+      "image_name": "",
+      "job_name": "dpgen_model_devi_job",
+      "job_type": "indicate",
+      "log_file": "*/model_devi.log",
+      "on_demand": 0,
+      "platform": "",
+      "region": "",
+      "scass_type": ""
+     },
+     "keep_backup": true,
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "model_devi_resources": {
+    "batch_type": "Lebesgue",
+    "group_size": 50
+   },
+   "train": {
+    "command": "dp",
+    "machine": {
+     "batch_type": "Lebesgue",
+     "context_type": "LebesgueContext",
+     "local_root": "./",
+     "remote_profile": {
+      "email": "",
+      "input_data": {
+       "checkpoint_files": [
+        "00*/checkpoint",
+        "00*/model.ckpt*"
+       ],
+       "checkpoint_time": 30,
+       "disk_size": 200,
+       "grouped": true,
+       "image_name": "",
+       "job_name": "dpgen_train_job",
+       "job_type": "indicate",
+       "log_file": "00*/train.log",
+       "on_demand": 0,
+       "platform": "",
+       "region": "",
+       "scass_type": ""
+      },
+      "keep_backup": true,
+      "password": "",
+      "program_id": 0
+     }
+    },
+    "resources": {
+     "batch_type": "Lebesgue",
+     "group_size": 1
+    }
+   },
+   "train_command": "dp",
+   "train_group_size": 1,
+   "train_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "",
+     "input_data": {
+      "checkpoint_files": [
+       "00*/checkpoint",
+       "00*/model.ckpt*"
+      ],
+      "checkpoint_time": 30,
+      "disk_size": 200,
+      "grouped": true,
+      "image_name": "",
+      "job_name": "dpgen_train_job",
+      "job_type": "indicate",
+      "log_file": "00*/train.log",
+      "on_demand": 0,
+      "platform": "",
+      "region": "",
+      "scass_type": ""
+     },
+     "keep_backup": true,
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "train_resources": {
+    "batch_type": "Lebesgue",
+    "group_size": 1
+   }
+  },
+  "examples/run/dp2.x-lammps-ABACUS-pw/fcc-al/machine.json": {
+   "api_version": "1.0",
+   "deepmd_version": "2.0.1",
+   "fp": {
+    "command": "OMP_NUM_THREADS=1 mpirun -n 8 abacus",
+    "machine": {
+     "batch_type": "Lebesgue",
+     "context_type": "LebesgueContext",
+     "local_root": "./",
+     "remote_profile": {
+      "email": "",
+      "input_data": {
+       "checkpoint_files": "sync_files",
+       "checkpoint_time": 30,
+       "disk_size": 100,
+       "grouped": true,
+       "image_name": "",
+       "job_name": "dpgen_fp_job",
+       "job_type": "indicate",
+       "log_file": "task*/fp.log",
+       "on_demand": 0,
+       "platform": "",
+       "scass_type": ""
+      },
+      "keep_backup": true,
+      "password": "",
+      "program_id": 0
+     }
+    },
+    "resources": {
+     "batch_type": "Lebesgue",
+     "group_size": 50,
+     "source_list": [
+      ""
+     ]
+    }
+   },
+   "fp_command": "OMP_NUM_THREADS=1 mpirun -n 8 abacus",
+   "fp_group_size": 50,
+   "fp_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "",
+     "input_data": {
+      "checkpoint_files": "sync_files",
+      "checkpoint_time": 30,
+      "disk_size": 100,
+      "grouped": true,
+      "image_name": "",
+      "job_name": "dpgen_fp_job",
+      "job_type": "indicate",
+      "log_file": "task*/fp.log",
+      "on_demand": 0,
+      "platform": "",
+      "scass_type": ""
+     },
+     "keep_backup": true,
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "fp_resources": {
+    "batch_type": "Lebesgue",
+    "group_size": 50,
+    "source_list": [
+     ""
+    ]
+   },
+   "model_devi": {
+    "command": "lmp -i input.lammps -v restart 0",
+    "machine": {
+     "batch_type": "Lebesgue",
+     "context_type": "LebesgueContext",
+     "local_root": "./",
+     "remote_profile": {
+      "email": "",
+      "input_data": {
+       "checkpoint_files": "sync_files",
+       "checkpoint_time": 30,
+       "disk_size": 200,
+       "grouped": true,
+       "image_name": "",
+       "job_name": "dpgen_model_devi_job",
+       "job_type": "indicate",
+       "log_file": "*/model_devi.log",
+       "on_demand": 0,
+       "platform": "",
+       "region": "",
+       "scass_type": ""
+      },
+      "keep_backup": true,
+      "password": "",
+      "program_id": 0
+     }
+    },
+    "resources": {
+     "batch_type": "Lebesgue",
+     "group_size": 50
+    }
+   },
+   "model_devi_command": "lmp -i input.lammps -v restart 0",
+   "model_devi_group_size": 50,
+   "model_devi_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "",
+     "input_data": {
+      "checkpoint_files": "sync_files",
+      "checkpoint_time": 30,
+      "disk_size": 200,
+      "grouped": true,
+      "image_name": "",
+      "job_name": "dpgen_model_devi_job",
+      "job_type": "indicate",
+      "log_file": "*/model_devi.log",
+      "on_demand": 0,
+      "platform": "",
+      "region": "",
+      "scass_type": ""
+     },
+     "keep_backup": true,
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "model_devi_resources": {
+    "batch_type": "Lebesgue",
+    "group_size": 50
+   },
+   "train": {
+    "command": "dp",
+    "machine": {
+     "batch_type": "Lebesgue",
+     "context_type": "LebesgueContext",
+     "local_root": "./",
+     "remote_profile": {
+      "email": "",
+      "input_data": {
+       "checkpoint_files": [
+        "00*/checkpoint",
+        "00*/model.ckpt*"
+       ],
+       "checkpoint_time": 30,
+       "disk_size": 200,
+       "grouped": true,
+       "image_name": "",
+       "job_name": "dpgen_train_job",
+       "job_type": "indicate",
+       "log_file": "00*/train.log",
+       "on_demand": 0,
+       "platform": "",
+       "region": "",
+       "scass_type": ""
+      },
+      "keep_backup": true,
+      "password": "",
+      "program_id": 0
+     }
+    },
+    "resources": {
+     "batch_type": "Lebesgue",
+     "group_size": 1
+    }
+   },
+   "train_command": "dp",
+   "train_group_size": 1,
+   "train_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "",
+     "input_data": {
+      "checkpoint_files": [
+       "00*/checkpoint",
+       "00*/model.ckpt*"
+      ],
+      "checkpoint_time": 30,
+      "disk_size": 200,
+      "grouped": true,
+      "image_name": "",
+      "job_name": "dpgen_train_job",
+      "job_type": "indicate",
+      "log_file": "00*/train.log",
+      "on_demand": 0,
+      "platform": "",
+      "region": "",
+      "scass_type": ""
+     },
+     "keep_backup": true,
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "train_resources": {
+    "batch_type": "Lebesgue",
+    "group_size": 1
+   }
+  },
+  "examples/run/dp2.x-lammps-ABACUS-pw/methane/machine.json": {
+   "api_version": "1.0",
+   "fp": [
+    {
+     "command": "ABACUS.mpi",
+     "machine": {
+      "batch_type": "PBS",
+      "context_type": "SSHContext",
+      "local_root": "./",
+      "remote_profile": {
+       "hostname": "39.xxx.xx.xx",
+       "username": "user1234"
+      },
+      "remote_root": "/home/user1234/work_path_dpdispatcher_test"
+     },
+     "resources": {
+      "cpu_per_node": 32,
+      "gpu_per_node": 0,
+      "group_size": 1,
+      "number_node": 1,
+      "queue_name": "G_32_128",
+      "source_list": [
+       "~/abacus.env"
+      ]
+     }
+    }
+   ],
+   "fp_command": "ABACUS.mpi",
+   "fp_group_size": 1,
+   "fp_machine": {
+    "batch_type": "PBS",
+    "context_type": "SSHContext",
+    "local_root": "./",
+    "remote_profile": {
+     "hostname": "39.xxx.xx.xx",
+     "username": "user1234"
+    },
+    "remote_root": "/home/user1234/work_path_dpdispatcher_test"
+   },
+   "fp_resources": {
+    "cpu_per_node": 32,
+    "gpu_per_node": 0,
+    "group_size": 1,
+    "number_node": 1,
+    "queue_name": "G_32_128",
+    "source_list": [
+     "~/abacus.env"
+    ]
+   },
+   "model_devi": [
+    {
+     "command": "lmp",
+     "machine": {
+      "batch_type": "PBS",
+      "context_type": "SSHContext",
+      "local_root": "./",
+      "remote_profile": {
+       "hostname": "39.xxx.xx.xx",
+       "username": "user1234"
+      },
+      "remote_root": "/home/user1234/work_path_dpdispatcher_test"
+     },
+     "resources": {
+      "cpu_per_node": 4,
+      "gpu_per_node": 1,
+      "group_size": 5,
+      "number_node": 1,
+      "queue_name": "T4_4_15",
+      "source_list": [
+       "/home/user1234/deepmd.1.2.4.env"
+      ]
+     }
+    }
+   ],
+   "model_devi_command": "lmp",
+   "model_devi_group_size": 5,
+   "model_devi_machine": {
+    "batch_type": "PBS",
+    "context_type": "SSHContext",
+    "local_root": "./",
+    "remote_profile": {
+     "hostname": "39.xxx.xx.xx",
+     "username": "user1234"
+    },
+    "remote_root": "/home/user1234/work_path_dpdispatcher_test"
+   },
+   "model_devi_resources": {
+    "cpu_per_node": 4,
+    "gpu_per_node": 1,
+    "group_size": 5,
+    "number_node": 1,
+    "queue_name": "T4_4_15",
+    "source_list": [
+     "/home/user1234/deepmd.1.2.4.env"
+    ]
+   },
+   "train": [
+    {
+     "command": "dp",
+     "machine": {
+      "batch_type": "PBS",
+      "context_type": "SSHContext",
+      "local_root": "./",
+      "remote_profile": {
+       "hostname": "39.xxx.xx.xx",
+       "username": "user1234"
+      },
+      "remote_root": "/home/user1234/work_path_dpdispatcher_test"
+     },
+     "resources": {
+      "cpu_per_node": 4,
+      "custom_flags": [
+       "#SBATCH --mem=32G"
+      ],
+      "gpu_per_node": 1,
+      "group_size": 1,
+      "number_node": 1,
+      "para_deg": 3,
+      "queue_name": "T4_4_15",
+      "source_list": [
+       "/home/user1234/deepmd.1.2.4.env"
+      ],
+      "strategy": {
+       "if_cuda_multi_devices": true
+      }
+     }
+    }
+   ],
+   "train_command": "dp",
+   "train_group_size": 1,
+   "train_machine": {
+    "batch_type": "PBS",
+    "context_type": "SSHContext",
+    "local_root": "./",
+    "remote_profile": {
+     "hostname": "39.xxx.xx.xx",
+     "username": "user1234"
+    },
+    "remote_root": "/home/user1234/work_path_dpdispatcher_test"
+   },
+   "train_resources": {
+    "cpu_per_node": 4,
+    "custom_flags": [
+     "#SBATCH --mem=32G"
+    ],
+    "gpu_per_node": 1,
+    "group_size": 1,
+    "number_node": 1,
+    "para_deg": 3,
+    "queue_name": "T4_4_15",
+    "source_list": [
+     "/home/user1234/deepmd.1.2.4.env"
+    ],
+    "strategy": {
+     "if_cuda_multi_devices": true
+    }
+   }
+  },
+  "examples/run/dp2.x-lammps-gaussian/machine.json": {
+   "api_version": "1.0",
+   "deepmd_version": "2.1.0",
+   "fp": {
+    "command": "g09 < input > output ||:",
+    "machine": {
+     "batch_type": "Lebesgue",
+     "context_type": "LebesgueContext",
+     "local_root": "./",
+     "remote_profile": {
+      "email": "xxx",
+      "input_data": {
+       "api_version": 2,
+       "disk_size": 100,
+       "grouped": true,
+       "image_name": "LBG_Gaussian_09_v2",
+       "job_name": "dpgen_fp_job",
+       "job_type": "indicate",
+       "log_file": "task*/fp.log",
+       "on_demand": 0,
+       "platform": "ali",
+       "scass_type": "c16_m32_cpu"
+      },
+      "password": "xxx",
+      "program_id": 123
+     }
+    },
+    "resources": {
+     "batch_type": "Lebesgue",
+     "cpu_per_node": 16,
+     "gpu_per_node": 0,
+     "group_size": 10,
+     "number_node": 1,
+     "queue_name": "CPU",
+     "source_list": [
+      "/root/g09.sh"
+     ]
+    }
+   },
+   "fp_command": "g09 < input > output ||:",
+   "fp_group_size": 10,
+   "fp_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "xxx",
+     "input_data": {
+      "api_version": 2,
+      "disk_size": 100,
+      "grouped": true,
+      "image_name": "LBG_Gaussian_09_v2",
+      "job_name": "dpgen_fp_job",
+      "job_type": "indicate",
+      "log_file": "task*/fp.log",
+      "on_demand": 0,
+      "platform": "ali",
+      "scass_type": "c16_m32_cpu"
+     },
+     "password": "xxx",
+     "program_id": 123
+    }
+   },
+   "fp_resources": {
+    "batch_type": "Lebesgue",
+    "cpu_per_node": 16,
+    "gpu_per_node": 0,
+    "group_size": 10,
+    "number_node": 1,
+    "queue_name": "CPU",
+    "source_list": [
+     "/root/g09.sh"
+    ]
+   },
+   "model_devi": {
+    "command": "lmp",
+    "machine": {
+     "batch_type": "Lebesgue",
+     "context_type": "LebesgueContext",
+     "local_root": "./",
+     "remote_profile": {
+      "email": "xxx",
+      "input_data": {
+       "disk_size": 200,
+       "grouped": true,
+       "image_name": "LBG_DeePMD-kit_2.1.0_v1",
+       "job_name": "dpgen_model_devi_job",
+       "job_type": "indicate",
+       "log_file": "*/model_devi.log",
+       "on_demand": 0,
+       "platform": "ali",
+       "scass_type": "c4_m15_1 * NVIDIA T4"
+      },
+      "keep_backup": true,
+      "password": "xxx",
+      "program_id": 123
+     }
+    },
+    "resources": {
+     "batch_type": "Lebesgue",
+     "cpu_per_node": 4,
+     "gpu_per_node": 1,
+     "group_size": 50,
+     "number_node": 1,
+     "queue_name": "T4_4_15"
+    }
+   },
+   "model_devi_command": "lmp",
+   "model_devi_group_size": 50,
+   "model_devi_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "xxx",
+     "input_data": {
+      "disk_size": 200,
+      "grouped": true,
+      "image_name": "LBG_DeePMD-kit_2.1.0_v1",
+      "job_name": "dpgen_model_devi_job",
+      "job_type": "indicate",
+      "log_file": "*/model_devi.log",
+      "on_demand": 0,
+      "platform": "ali",
+      "scass_type": "c4_m15_1 * NVIDIA T4"
+     },
+     "keep_backup": true,
+     "password": "xxx",
+     "program_id": 123
+    }
+   },
+   "model_devi_resources": {
+    "batch_type": "Lebesgue",
+    "cpu_per_node": 4,
+    "gpu_per_node": 1,
+    "group_size": 50,
+    "number_node": 1,
+    "queue_name": "T4_4_15"
+   },
+   "train": {
+    "command": "dp",
+    "machine": {
+     "batch_type": "Lebesgue",
+     "context_type": "LebesgueContext",
+     "local_root": "./",
+     "remote_profile": {
+      "email": "xxx",
+      "input_data": {
+       "checkpoint_files": [
+        "00*/checkpoint",
+        "00*/model.ckpt*"
+       ],
+       "checkpoint_time": 30,
+       "disk_size": 100,
+       "grouped": true,
+       "image_name": "LBG_DeePMD-kit_2.1.0_v1",
+       "job_name": "dpgen_train_job",
+       "job_type": "indicate",
+       "log_file": "00*/train.log",
+       "on_demand": 0,
+       "platform": "ali",
+       "scass_type": "c4_m15_1 * NVIDIA T4"
+      },
+      "keep_backup": true,
+      "password": "xxx",
+      "program_id": 123
+     }
+    },
+    "resources": {
+     "batch_type": "Lebesgue",
+     "cpu_per_node": 4,
+     "gpu_per_node": 1,
+     "group_size": 1,
+     "number_node": 1,
+     "queue_name": "T4_4_15"
+    }
+   },
+   "train_command": "dp",
+   "train_group_size": 1,
+   "train_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "xxx",
+     "input_data": {
+      "checkpoint_files": [
+       "00*/checkpoint",
+       "00*/model.ckpt*"
+      ],
+      "checkpoint_time": 30,
+      "disk_size": 100,
+      "grouped": true,
+      "image_name": "LBG_DeePMD-kit_2.1.0_v1",
+      "job_name": "dpgen_train_job",
+      "job_type": "indicate",
+      "log_file": "00*/train.log",
+      "on_demand": 0,
+      "platform": "ali",
+      "scass_type": "c4_m15_1 * NVIDIA T4"
+     },
+     "keep_backup": true,
+     "password": "xxx",
+     "program_id": 123
+    }
+   },
+   "train_resources": {
+    "batch_type": "Lebesgue",
+    "cpu_per_node": 4,
+    "gpu_per_node": 1,
+    "group_size": 1,
+    "number_node": 1,
+    "queue_name": "T4_4_15"
+   }
+  },
+  "examples/simplify-MAPbI3-scan-lebesgue/simplify_example/machine.json": {
+   "_comment1": "dependent on dpdispatcher 0.4.15",
+   "api_version": "1.0",
+   "fp": {
+    "command": "ulimit -m unlimited; ulimit -s unlimited; mpirun -n 32 vasp_std",
+    "machine": {
+     "batch_type": "Lebesgue",
+     "context_type": "LebesgueContext",
+     "local_root": "./",
+     "remote_profile": {
+      "email": "",
+      "input_data": {
+       "api_version": 2,
+       "checkpoint_files": "sync_files",
+       "checkpoint_time": 15,
+       "disk_size": 100,
+       "grouped": true,
+       "image_name": "LBG_vasp-5-4-4_v1",
+       "job_name": "simplify_MAPbI3-scan_fp_job",
+       "job_type": "indicate",
+       "log_file": "**/fp.log",
+       "on_demand": 0,
+       "platform": "ali",
+       "scass_type": "c32_m64_cpu"
+      },
+      "password": "",
+      "program_id": 0
+     }
+    },
+    "resources": {
+     "batch_type": "Lebesgue",
+     "cpu_per_node": 32,
+     "gpu_per_node": 0,
+     "group_size": 10,
+     "number_node": 15,
+     "queue_name": "CPU",
+     "source_list": [
+      "/opt/intel/oneapi/setvars.sh"
+     ]
+    }
+   },
+   "fp_command": "ulimit -m unlimited; ulimit -s unlimited; mpirun -n 32 vasp_std",
+   "fp_group_size": 10,
+   "fp_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "",
+     "input_data": {
+      "api_version": 2,
+      "checkpoint_files": "sync_files",
+      "checkpoint_time": 15,
+      "disk_size": 100,
+      "grouped": true,
+      "image_name": "LBG_vasp-5-4-4_v1",
+      "job_name": "simplify_MAPbI3-scan_fp_job",
+      "job_type": "indicate",
+      "log_file": "**/fp.log",
+      "on_demand": 0,
+      "platform": "ali",
+      "scass_type": "c32_m64_cpu"
+     },
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "fp_resources": {
+    "batch_type": "Lebesgue",
+    "cpu_per_node": 32,
+    "gpu_per_node": 0,
+    "group_size": 10,
+    "number_node": 15,
+    "queue_name": "CPU",
+    "source_list": [
+     "/opt/intel/oneapi/setvars.sh"
+    ]
+   },
+   "model_devi": {
+    "command": "dp",
+    "machine": {
+     "batch_type": "Lebesgue",
+     "context_type": "LebesgueContext",
+     "local_root": "./",
+     "remote_profile": {
+      "email": "",
+      "input_data": {
+       "api_version": 2,
+       "checkpoint_files": "sync_files",
+       "checkpoint_time": 15,
+       "disk_size": 100,
+       "grouped": true,
+       "image_name": "LBG_DeePMD-kit_2.1.1_v1.1",
+       "job_name": "MAPbI3-scan_md_job",
+       "job_type": "indicate",
+       "log_file": "cubic-*/*/md.log",
+       "on_demand": 0,
+       "platform": "ali",
+       "scass_type": "c8_m32_1 * NVIDIA V100"
+      },
+      "password": "",
+      "program_id": 0
+     }
+    },
+    "resources": {
+     "batch_type": "Lebesgue",
+     "cpu_per_node": 4,
+     "gpu_per_node": 1,
+     "group_size": 10,
+     "number_node": 15,
+     "queue_name": "V100_8_32"
+    }
+   },
+   "model_devi_command": "dp",
+   "model_devi_group_size": 10,
+   "model_devi_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "",
+     "input_data": {
+      "api_version": 2,
+      "checkpoint_files": "sync_files",
+      "checkpoint_time": 15,
+      "disk_size": 100,
+      "grouped": true,
+      "image_name": "LBG_DeePMD-kit_2.1.1_v1.1",
+      "job_name": "MAPbI3-scan_md_job",
+      "job_type": "indicate",
+      "log_file": "cubic-*/*/md.log",
+      "on_demand": 0,
+      "platform": "ali",
+      "scass_type": "c8_m32_1 * NVIDIA V100"
+     },
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "model_devi_resources": {
+    "batch_type": "Lebesgue",
+    "cpu_per_node": 4,
+    "gpu_per_node": 1,
+    "group_size": 10,
+    "number_node": 15,
+    "queue_name": "V100_8_32"
+   },
+   "train": {
+    "command": "dp",
+    "machine": {
+     "batch_type": "Lebesgue",
+     "context_type": "LebesgueContext",
+     "local_root": "./",
+     "remote_profile": {
+      "email": "",
+      "input_data": {
+       "api_version": 2,
+       "checkpoint_files": [
+        "00*/model.ckpt*",
+        "00*/checkpoint"
+       ],
+       "checkpoint_time": 15,
+       "disk_size": 100,
+       "grouped": true,
+       "image_name": "LBG_DeePMD-kit_2.1.1_v1.1",
+       "job_name": "simplify_MAPbI3-scan_train_job",
+       "job_type": "indicate",
+       "log_file": "00*/lcurve.out",
+       "on_demand": 0,
+       "platform": "ali",
+       "scass_type": "c8_m32_1 * NVIDIA V100"
+      },
+      "password": "",
+      "program_id": 0
+     }
+    },
+    "resources": {
+     "batch_type": "Lebesgue",
+     "cpu_per_node": 4,
+     "gpu_per_node": 1,
+     "group_size": 1,
+     "number_node": 15,
+     "queue_name": "V100_8_32"
+    }
+   },
+   "train_command": "dp",
+   "train_group_size": 1,
+   "train_machine": {
+    "batch_type": "Lebesgue",
+    "context_type": "LebesgueContext",
+    "local_root": "./",
+    "remote_profile": {
+     "email": "",
+     "input_data": {
+      "api_version": 2,
+      "checkpoint_files": [
+       "00*/model.ckpt*",
+       "00*/checkpoint"
+      ],
+      "checkpoint_time": 15,
+      "disk_size": 100,
+      "grouped": true,
+      "image_name": "LBG_DeePMD-kit_2.1.1_v1.1",
+      "job_name": "simplify_MAPbI3-scan_train_job",
+      "job_type": "indicate",
+      "log_file": "00*/lcurve.out",
+      "on_demand": 0,
+      "platform": "ali",
+      "scass_type": "c8_m32_1 * NVIDIA V100"
+     },
+     "password": "",
+     "program_id": 0
+    }
+   },
+   "train_resources": {
+    "batch_type": "Lebesgue",
+    "cpu_per_node": 4,
+    "gpu_per_node": 1,
+    "group_size": 1,
+    "number_node": 15,
+    "queue_name": "V100_8_32"
+   }
+  }
+ },
+ "submission_spec": {
+  "_abs_work_base": "<ABS_WORK_BASE>",
+  "backward_common_files": [],
+  "belonging_jobs": [],
+  "belonging_tasks": [
+   {
+    "backward_files": [
+     "OUTCAR",
+     "log.lammps"
+    ],
+    "command": "mpirun -n 4 vasp_std",
+    "errlog": "error.log",
+    "forward_files": [
+     "INPUT",
+     "conf.poscar"
+    ],
+    "outlog": "fp.log",
+    "task_work_path": "task.000"
+   },
+   {
+    "backward_files": [
+     "OUTCAR",
+     "log.lammps"
+    ],
+    "command": "mpirun -n 4 vasp_std",
+    "errlog": "error.log",
+    "forward_files": [
+     "INPUT",
+     "conf.poscar"
+    ],
+    "outlog": "fp.log",
+    "task_work_path": "task.001"
+   },
+   {
+    "backward_files": [
+     "OUTCAR",
+     "log.lammps"
+    ],
+    "command": "mpirun -n 4 vasp_std",
+    "errlog": "error.log",
+    "forward_files": [
+     "INPUT",
+     "conf.poscar"
+    ],
+    "outlog": "fp.log",
+    "task_work_path": "task.002"
+   }
+  ],
+  "forward_common_files": [
+   "freeze_model.pb"
+  ],
+  "machine": {
+   "batch_type": "Shell",
+   "clean_asynchronously": false,
+   "context_type": "LocalContext",
+   "local_root": "<CWD>",
+   "remote_profile": {
+    "symlink": true
+   },
+   "remote_root": "/tmp/dpgen_p2_fixture",
+   "retry_count": 3
+  },
+  "resources": {
+   "append_script": [],
+   "cpu_per_node": 4,
+   "custom_flags": [],
+   "envs": {},
+   "gpu_per_node": 0,
+   "group_size": 2,
+   "kwargs": {},
+   "module_list": [],
+   "module_purge": false,
+   "module_unload_list": [],
+   "number_node": 1,
+   "para_deg": 1,
+   "prepend_script": [],
+   "queue_name": "cpu-queue",
+   "source_list": [],
+   "strategy": {
+    "if_cuda_multi_devices": false,
+    "ratio_unfinished": 0.0
+   },
+   "wait_time": 0
+  },
+  "work_base": "/data/dpgen_stage/02.fp"
+ }
+}

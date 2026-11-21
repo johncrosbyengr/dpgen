@@ -614,7 +614,7 @@ def gen_init_surf(args):
     if args.MACHINE is not None:
         mdata = load_file(args.MACHINE)
         # Decide a proper machine
-        mdata = convert_mdata(mdata, ["fp"])
+        mdata = convert_mdata(mdata, ["fp"], pool_stages=())
         # disp = make_dispatcher(mdata["fp_machine"])
 
     # stage = args.STAGE

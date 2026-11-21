@@ -1,14 +1,49 @@
 #!/usr/bin/env python
 
+import re
 
-def convert_mdata(mdata, task_types=["train", "model_devi", "fp"]):
+from dpdispatcher import Machine, Resources
+
+from dpgen import dlog
+
+# Stages that accept a pool (a list of two or more machine entries) in v1.
+# A pool given for "train" or for the stages of the other commands keeps
+# today's behaviour (first entry only) and warns.
+POOL_STAGES = ("fp", "model_devi")
+
+# Keys of one pool entry: today's stage format plus the pool options.
+_ENTRY_BASE_FIELDS = (
+    "command",
+    "machine",
+    "resources",
+    "user_forward_files",
+    "user_backward_files",
+    "group_size",
+)
+_ENTRY_POOL_FIELDS = ("name", "max_jobs", "accept")
+_ENTRY_FIELDS = _ENTRY_BASE_FIELDS + _ENTRY_POOL_FIELDS
+
+# Stage-wide dispatch options, from the top-level "dispatch" object of
+# machine.json; these are their defaults.
+_DISPATCH_DEFAULTS = {"max_attempts": 3, "disable_after": 2, "check_interval": 30}
+
+_ENTRY_NAME_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def convert_mdata(
+    mdata, task_types=["train", "model_devi", "fp"], pool_stages=POOL_STAGES
+):
     """Convert mdata for DP-GEN main process.
     New convension is like mdata["fp"]["machine"],
     DP-GEN needs mdata["fp_machine"].
 
-    Notice that we deprecate the function which can automatically select one most avalaible machine,
-    since this function was only used by Angus, and only supports for Slurm.
-    In the future this can be implemented.
+    A stage may be given as an object (today's format), as a list with one
+    entry (today's format too) or, for the stages in pool_stages, as a list
+    of two or more entries: a pool.  A pool is checked at once and stored,
+    with its dispatch options, in mdata["dispatch_pools"][task_type]; the
+    legacy keys still hold the first entry's values, so code that knows
+    nothing about pools keeps working.  A pool given for a stage not in
+    pool_stages is a warning and today's behaviour: the first entry only.
 
     Parameters
     ----------
@@ -16,25 +51,215 @@ def convert_mdata(mdata, task_types=["train", "model_devi", "fp"]):
         Machine parameters to be converted.
     task_types : list of string
         Type of tasks, default is ["train", "model_devi", "fp"]
+    pool_stages : tuple of string
+        Stages that may be given as a pool; commands that cannot dispatch to
+        a pool should pass an empty tuple.
 
     Returns
     -------
     dict
         mdata converted
     """
+    dispatch_options = _check_dispatch_options(mdata.get("dispatch"), task_types)
     for task_type in task_types:
         if task_type in mdata:
+            pool_fields = ()
             if isinstance(mdata[task_type], dict):
                 task_data = mdata[task_type]
             elif isinstance(mdata[task_type], (list, tuple)):
                 task_data = mdata[task_type][0]
+                if len(mdata[task_type]) > 1:
+                    if task_type in pool_stages:
+                        mdata.setdefault("dispatch_pools", {})[task_type] = _check_pool(
+                            task_type,
+                            mdata[task_type],
+                            dispatch_options.get(task_type, dict(_DISPATCH_DEFAULTS)),
+                        )
+                        pool_fields = _ENTRY_POOL_FIELDS
+                    else:
+                        dlog.warning(
+                            f"mdata/{task_type}: a pool of {len(mdata[task_type])} "
+                            "machines is not supported for this stage yet; "
+                            "using the first entry only"
+                        )
             else:
                 raise TypeError(f"mdata/{task_type} should be dict or list!")
             for key, item in task_data.items():
-                if "comments" not in key:
+                if "comments" not in key and key not in pool_fields:
                     mdata[task_type + "_" + key] = item
             group_size = task_data["resources"].get("group_size", 1)
             if group_size == 1:
                 group_size = task_data.get("group_size", 1)
             mdata[task_type + "_" + "group_size"] = group_size
     return mdata
+
+
+def _check_dispatch_options(dispatch, task_types):
+    """Check the top-level "dispatch" object of machine.json.
+
+    Returns {stage: options with defaults filled in}.  Anything bad raises
+    ValueError naming the stage and the option.
+    """
+    if dispatch is None:
+        return {}
+    if not isinstance(dispatch, dict):
+        raise ValueError("machine.json 'dispatch' should be an object!")
+    known_stages = set(task_types) | set(POOL_STAGES) | {"train"}
+    options = {}
+    for stage, stage_options in dispatch.items():
+        if stage not in known_stages:
+            raise ValueError(
+                f"machine.json 'dispatch': unknown stage '{stage}' "
+                f"(known stages: {', '.join(sorted(known_stages))})"
+            )
+        if not isinstance(stage_options, dict):
+            raise ValueError(
+                f"machine.json 'dispatch' stage '{stage}' should be an object!"
+            )
+        checked = dict(_DISPATCH_DEFAULTS)
+        for name, value in stage_options.items():
+            if name not in _DISPATCH_DEFAULTS:
+                raise ValueError(
+                    f"machine.json 'dispatch' stage '{stage}': unknown option "
+                    f"'{name}' (known options: {', '.join(_DISPATCH_DEFAULTS)})"
+                )
+            if not _is_int(value):
+                raise ValueError(
+                    f"machine.json 'dispatch' stage '{stage}' option '{name}' "
+                    f"should be an integer, got {value!r}"
+                )
+            if value <= 0:
+                raise ValueError(
+                    f"machine.json 'dispatch' stage '{stage}' option '{name}' "
+                    f"should be positive, got {value}"
+                )
+            checked[name] = value
+        options[stage] = checked
+    return options
+
+
+def _check_pool(stage, entries, stage_options):
+    """Check one machine pool and return it with defaults filled in.
+
+    Parameters
+    ----------
+    stage : str
+        Stage name, for error messages.
+    entries : list
+        The pool entries, as given in machine.json.
+    stage_options : dict
+        The stage's dispatch options, defaults filled in.
+
+    Returns
+    -------
+    dict
+        {"entries": [...], "max_attempts": ..., "disable_after": ...,
+         "check_interval": ...}; every entry has "name", "max_jobs",
+         "accept" and the resolved "group_size" filled in.
+    """
+    names = set()
+    checked_entries = []
+    for pos, entry in enumerate(entries):
+        label = f"entry{pos}"
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"machine.json stage '{stage}' {label} should be an object!"
+            )
+        if isinstance(entry.get("name"), str) and entry["name"]:
+            label = entry["name"]
+
+        def bad(message):
+            return _entry_error(stage, label, message)
+
+        for key in entry:
+            if key not in _ENTRY_FIELDS and "comments" not in key:
+                raise bad(
+                    f"unknown field '{key}' (known fields: {', '.join(_ENTRY_FIELDS)})"
+                )
+        name = entry.get("name", f"entry{pos}")
+        if not isinstance(name, str) or not _ENTRY_NAME_PATTERN.fullmatch(name):
+            raise bad(
+                "'name' should be a string of letters, digits, '-' or '_', "
+                f"got {name!r}"
+            )
+        if name in names:
+            raise bad(f"duplicate entry name '{name}'")
+        names.add(name)
+        for required in ("command", "machine", "resources"):
+            if required not in entry:
+                raise bad(f"missing required field '{required}'")
+        if not isinstance(entry["command"], str):
+            raise bad(f"field 'command' should be a string, got {entry['command']!r}")
+        for key in ("machine", "resources"):
+            if not isinstance(entry[key], dict):
+                raise bad(f"field '{key}' should be an object, got {entry[key]!r}")
+        max_jobs = entry.get("max_jobs", 1)
+        if not _is_int(max_jobs) or max_jobs < 1:
+            raise bad(f"field 'max_jobs' should be an integer >= 1, got {max_jobs!r}")
+        accept = entry.get("accept", {})
+        if not isinstance(accept, dict):
+            raise bad(f"field 'accept' should be an object, got {accept!r}")
+        for key, value in accept.items():
+            if key == "sys_idx":
+                if not isinstance(value, list) or any(
+                    not _is_int(item) for item in value
+                ):
+                    raise bad(
+                        "'accept' key 'sys_idx' should be a list of integers, "
+                        f"got {value!r}"
+                    )
+            elif key in ("natoms_min", "natoms_max"):
+                if not _is_int(value):
+                    raise bad(
+                        f"'accept' key '{key}' should be an integer, got {value!r}"
+                    )
+            else:
+                raise bad(
+                    f"'accept' key '{key}' is unknown (known keys: sys_idx, "
+                    "natoms_min, natoms_max)"
+                )
+        if (
+            _is_int(accept.get("natoms_min"))
+            and _is_int(accept.get("natoms_max"))
+            and accept["natoms_min"] > accept["natoms_max"]
+        ):
+            raise bad(
+                "'accept' natoms_min "
+                f"({accept['natoms_min']}) is larger than natoms_max "
+                f"({accept['natoms_max']})"
+            )
+        if "group_size" in entry and not _is_int(entry["group_size"]):
+            raise bad(
+                f"field 'group_size' should be an integer, got {entry['group_size']!r}"
+            )
+        # check machine and resources with dpdispatcher's own argument
+        # checking, the same way they are read when the stage dispatches,
+        # so a typo inside an entry is reported now and not hours later.
+        try:
+            Machine.load_from_dict(entry["machine"])
+            Resources.load_from_dict(entry["resources"])
+        except Exception as e:
+            raise bad(f"invalid 'machine'/'resources' for dpdispatcher: {e}") from e
+        # the same group_size rule as the legacy keys above
+        group_size = entry["resources"].get("group_size", 1)
+        if group_size == 1:
+            group_size = entry.get("group_size", 1)
+        checked_entry = dict(entry)
+        checked_entry.update(
+            {
+                "name": name,
+                "max_jobs": max_jobs,
+                "accept": accept,
+                "group_size": group_size,
+            }
+        )
+        checked_entries.append(checked_entry)
+    return {"entries": checked_entries, **stage_options}
+
+
+def _entry_error(stage, label, message):
+    return ValueError(f"machine.json stage '{stage}' entry '{label}': {message}")
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)

@@ -158,9 +158,9 @@ def run_equi(confs, inter_param, mdata):
     inter_type = inter_param["type"]
     # vasp
     if inter_type in ["vasp", "abacus"]:
-        mdata = convert_mdata(mdata, ["fp"])
+        mdata = convert_mdata(mdata, ["fp"], pool_stages=())
     elif inter_type in lammps_task_type:
-        mdata = convert_mdata(mdata, ["model_devi"])
+        mdata = convert_mdata(mdata, ["model_devi"], pool_stages=())
     else:
         raise RuntimeError(f"unknown task {inter_type}, something wrong")
 
