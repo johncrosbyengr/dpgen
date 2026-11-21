@@ -543,7 +543,7 @@ def run_iter(param_file, machine_file):
             dlog.addHandler(queue_handler)
             listener.start()
 
-    mdata = convert_mdata(mdata, pool_stages=())
+    mdata = convert_mdata(mdata)
     max_tasks = 10000
     numb_task = 9
     record = "record.dpgen"

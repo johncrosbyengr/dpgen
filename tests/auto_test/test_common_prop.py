@@ -6,8 +6,7 @@ from dpgen.auto_test.common_prop import run_property
 
 class TestRunProperty(unittest.TestCase):
     @patch(
-        "dpgen.auto_test.common_prop.convert_mdata",
-        side_effect=lambda data, *args, **kwargs: data,
+        "dpgen.auto_test.common_prop.convert_mdata", side_effect=lambda data, _: data
     )
     @patch("dpgen.auto_test.common_prop.make_calculator")
     @patch("dpgen.auto_test.common_prop.util.collect_task")

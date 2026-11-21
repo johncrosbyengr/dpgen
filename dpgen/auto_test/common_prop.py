@@ -147,9 +147,9 @@ def run_property(confs, inter_param, property_list, mdata):
             inter_type = inter_param_prop["type"]
             # vasp
             if inter_type in ["vasp", "abacus"]:
-                mdata = convert_mdata(mdata, ["fp"], pool_stages=())
+                mdata = convert_mdata(mdata, ["fp"])
             elif inter_type in lammps_task_type:
-                mdata = convert_mdata(mdata, ["model_devi"], pool_stages=())
+                mdata = convert_mdata(mdata, ["model_devi"])
             else:
                 raise RuntimeError(f"unknown task {inter_type}, something wrong")
 

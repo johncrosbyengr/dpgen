@@ -214,7 +214,7 @@ def gen_init_reaction(args):
     jdata_arginfo = init_reaction_jdata_arginfo()
     jdata = normalize(jdata_arginfo, jdata)
 
-    mdata = convert_mdata(mdata, ["reaxff", "build", "fp"], pool_stages=())
+    mdata = convert_mdata(mdata, ["reaxff", "build", "fp"])
     record = "record.reaction"
     iter_rec = -1
     numb_task = 7

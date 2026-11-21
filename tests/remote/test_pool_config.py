@@ -9,7 +9,7 @@ from unittest import mock
 test_dir = os.path.abspath(os.path.join(os.path.dirname(__file__)))
 sys.path.insert(0, os.path.join(test_dir, "..", ".."))
 from dpgen.dispatcher.Dispatcher import make_submission  # noqa: E402
-from dpgen.remote.decide_machine import convert_mdata  # noqa: E402
+from dpgen.remote.decide_machine import POOL_STAGES, convert_mdata  # noqa: E402
 from dpgen.util import load_file  # noqa: E402
 
 from .context import setUpModule  # noqa: F401
@@ -41,7 +41,7 @@ class TestExamplesUnchanged(unittest.TestCase):
         expected = FIXTURE["flattened"]
         current = {
             str(p.relative_to(REPO_ROOT))
-            for p in REPO_ROOT.glob("examples/**/machine*.json")
+            for p in REPO_ROOT.glob("examples/**/*machine*.json")
         }
         self.assertEqual(set(expected), current)
         for rel_path, lab_mdata in expected.items():
@@ -117,7 +117,7 @@ class TestPoolLoads(unittest.TestCase):
             accept={"sys_idx": [0, 1], "natoms_max": 200},
             resources={"number_node": 1, "cpu_per_node": 8, "group_size": 4},
         )
-        mdata = convert_mdata({"fp": [shell_entry(), entry1]})
+        mdata = convert_mdata({"fp": [shell_entry(), entry1]}, pool_stages=POOL_STAGES)
         pool = mdata["dispatch_pools"]["fp"]
         self.assertEqual([e["name"] for e in pool["entries"]], ["entry0", "gpu"])
         self.assertEqual([e["max_jobs"] for e in pool["entries"]], [1, 2])
@@ -141,7 +141,9 @@ class TestPoolLoads(unittest.TestCase):
 
     def test_three_entry_model_devi_pool(self):
         entries = [shell_entry(), shell_entry(), shell_entry()]
-        mdata = convert_mdata({"fp": shell_entry(), "model_devi": entries})
+        mdata = convert_mdata(
+            {"fp": shell_entry(), "model_devi": entries}, pool_stages=POOL_STAGES
+        )
         pool = mdata["dispatch_pools"]["model_devi"]
         self.assertEqual(
             [e["name"] for e in pool["entries"]], ["entry0", "entry1", "entry2"]
@@ -156,7 +158,8 @@ class TestPoolLoads(unittest.TestCase):
             {
                 "fp": [shell_entry(), shell_entry()],
                 "dispatch": {"fp": {"max_attempts": 5, "check_interval": 10}},
-            }
+            },
+            pool_stages=POOL_STAGES,
         )
         pool = mdata["dispatch_pools"]["fp"]
         self.assertEqual(pool["max_attempts"], 5)
@@ -181,7 +184,7 @@ class TestPoolErrors(unittest.TestCase):
         if dispatch is not None:
             mdata["dispatch"] = dispatch
         with self.assertRaises(ValueError) as ctx:
-            convert_mdata(mdata)
+            convert_mdata(mdata, pool_stages=POOL_STAGES)
         message = str(ctx.exception)
         for needle in needles:
             self.assertIn(needle, message)
@@ -324,6 +327,106 @@ class TestPoolErrors(unittest.TestCase):
         )
 
 
+class TestPoolStrictChecks(unittest.TestCase):
+    """P2-fix1 requirement 2: the entry's machine and resources are checked
+    against dpdispatcher's dargs schema in strict mode; unknown keys, also
+    backend-specific ones of a different batch_type, are startup errors.
+    """
+
+    def assertBad(self, entry, *needles):
+        with self.assertRaises(ValueError) as ctx:
+            convert_mdata({"fp": [shell_entry(), entry]}, pool_stages=POOL_STAGES)
+        message = str(ctx.exception)
+        for needle in needles:
+            self.assertIn(needle, message)
+
+    def test_typo_key_in_resources(self):
+        self.assertBad(
+            shell_entry(resources={"cpu_per_nod": 8, "group_size": 1}),
+            "stage 'fp'",
+            "entry 'entry1'",
+            "cpu_per_nod",
+            "cpu_per_node",  # dargs's "Did you mean" suggestion
+        )
+
+    def test_unknown_key_in_machine(self):
+        self.assertBad(
+            shell_entry(machine={**shell_entry()["machine"], "hostnme": "cluster-a"}),
+            "stage 'fp'",
+            "entry 'entry1'",
+            "hostnme",
+        )
+
+    def test_backend_specific_key_of_another_batch_type(self):
+        # remote_latest exists for Lebesgue, not for Slurm
+        entry = shell_entry(
+            machine={**shell_entry()["machine"], "batch_type": "Slurm"},
+            resources={"group_size": 1, "kwargs": {"remote_latest": True}},
+        )
+        self.assertBad(entry, "stage 'fp'", "entry 'entry1'", "remote_latest")
+
+    def test_backend_specific_key_of_the_own_batch_type_passes(self):
+        entry = shell_entry(
+            machine={**shell_entry()["machine"], "batch_type": "Slurm"},
+            resources={"group_size": 1, "kwargs": {"custom_gpu_line": "gpu:2"}},
+        )
+        mdata = convert_mdata({"fp": [shell_entry(), entry]}, pool_stages=POOL_STAGES)
+        self.assertEqual(len(mdata["dispatch_pools"]["fp"]["entries"]), 2)
+
+    def test_pool_from_an_example_file_passes(self):
+        """A pool built from the machine/resources of an examples/ file
+        passes the strict check.
+        """
+        stage = load_file(
+            str(REPO_ROOT / "examples/run/dp2.x-lammps-gaussian/machine.json")
+        )["fp"]
+        entry = {
+            "command": stage["command"],
+            "machine": stage["machine"],
+            "resources": stage["resources"],
+        }
+        mdata = convert_mdata(
+            {"fp": [entry, dict(entry, name="second")]}, pool_stages=POOL_STAGES
+        )
+        self.assertEqual(len(mdata["dispatch_pools"]["fp"]["entries"]), 2)
+
+
+class TestNoConnections(unittest.TestCase):
+    """P2-fix1 requirement 1: checking a pool opens no connection and
+    creates no file or directory.
+    """
+
+    def test_ssh_pool_check_opens_nothing(self):
+        ssh_machine = {
+            "batch_type": "Shell",
+            "context_type": "SSH",
+            "local_root": "./",
+            "remote_root": "/tmp/dpgen_pool_test",
+            "remote_profile": {
+                "hostname": "cluster-a.invalid",
+                "username": "user",
+                "port": 22,
+            },
+        }
+        cwd_files = set(os.listdir("."))
+        with (
+            mock.patch(
+                "paramiko.SSHClient.connect",
+                side_effect=AssertionError("SSH connection attempted"),
+            ),
+            mock.patch(
+                "socket.socket.connect",
+                side_effect=AssertionError("socket connection attempted"),
+            ),
+        ):
+            mdata = convert_mdata(
+                {"fp": [shell_entry(), shell_entry(machine=ssh_machine)]},
+                pool_stages=POOL_STAGES,
+            )
+        self.assertEqual(len(mdata["dispatch_pools"]["fp"]["entries"]), 2)
+        self.assertEqual(set(os.listdir(".")), cwd_files)
+
+
 class TestPoolUnsupportedStages(unittest.TestCase):
     """A pool given for train, or for the stages of the other commands,
     keeps today's behaviour (first entry only) and logs a warning.
@@ -345,7 +448,7 @@ class TestPoolUnsupportedStages(unittest.TestCase):
     def test_train_pool_warns_and_uses_first_entry(self):
         mdata = {"train": [shell_entry(), shell_entry(command="dp")]}
         with self._capture_warnings() as warnings:
-            converted = convert_mdata(mdata)
+            converted = convert_mdata(mdata, pool_stages=POOL_STAGES)
         self.assertTrue(
             any("not supported" in line for line in warnings),
             f"no warning in {warnings}",
@@ -353,16 +456,45 @@ class TestPoolUnsupportedStages(unittest.TestCase):
         self.assertEqual(converted["train_command"], shell_entry()["command"])
         self.assertNotIn("dispatch_pools", converted)
 
-    def test_pool_in_other_commands_warns_and_uses_first_entry(self):
+    def test_default_call_warns_and_uses_first_entry(self):
+        """convert_mdata without extra arguments behaves for pools as the
+        other commands need: warn, first entry (only run_iter opts in).
+        """
         mdata = {"fp": [shell_entry(), shell_entry(command="vasp_gam")]}
         with self._capture_warnings() as warnings:
-            converted = convert_mdata(mdata, ["fp"], pool_stages=())
+            converted = convert_mdata(mdata)
         self.assertTrue(
             any("not supported" in line for line in warnings),
             f"no warning in {warnings}",
         )
         self.assertEqual(converted["fp_command"], shell_entry()["command"])
         self.assertNotIn("dispatch_pools", converted)
+
+
+class TestRunIterEnablesPools(unittest.TestCase):
+    def test_run_iter_passes_pool_stages(self):
+        """Dpgen run is the one command that turns pools on for fp and
+        model_devi.
+        """
+        from dpgen.generator import run as rund
+
+        mdata = {"fp": [shell_entry(), shell_entry()]}
+        recorded = {}
+
+        def fake_convert(*args, **kwargs):
+            recorded.update(kwargs)
+            raise RuntimeError("stop after convert_mdata")
+
+        with (
+            mock.patch.object(rund, "load_file", side_effect=[{}, mdata]),
+            mock.patch.object(rund, "run_jdata_arginfo"),
+            mock.patch.object(rund, "normalize", side_effect=lambda ai, j: j),
+            mock.patch.object(rund, "update_mass_map", lambda j: None),
+            mock.patch.object(rund, "convert_mdata", side_effect=fake_convert),
+        ):
+            with self.assertRaises(RuntimeError):
+                rund.run_iter("param.json", "machine.json")
+        self.assertEqual(recorded["pool_stages"], POOL_STAGES)
 
 
 if __name__ == "__main__":

@@ -6,9 +6,10 @@ from dpdispatcher import Machine, Resources
 
 from dpgen import dlog
 
-# Stages that accept a pool (a list of two or more machine entries) in v1.
-# A pool given for "train" or for the stages of the other commands keeps
-# today's behaviour (first entry only) and warns.
+# Stages for which a stage of machine.json may be given as a pool, i.e. a
+# list of two or more machine entries; only `dpgen run` enables them.  In
+# every other command, and by default, a pool is a warning and the first
+# entry (today's behaviour).
 POOL_STAGES = ("fp", "model_devi")
 
 # Keys of one pool entry: today's stage format plus the pool options.
@@ -30,9 +31,7 @@ _DISPATCH_DEFAULTS = {"max_attempts": 3, "disable_after": 2, "check_interval": 3
 _ENTRY_NAME_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 
 
-def convert_mdata(
-    mdata, task_types=["train", "model_devi", "fp"], pool_stages=POOL_STAGES
-):
+def convert_mdata(mdata, task_types=["train", "model_devi", "fp"], pool_stages=()):
     """Convert mdata for DP-GEN main process.
     New convension is like mdata["fp"]["machine"],
     DP-GEN needs mdata["fp_machine"].
@@ -45,6 +44,10 @@ def convert_mdata(
     nothing about pools keeps working.  A pool given for a stage not in
     pool_stages is a warning and today's behaviour: the first entry only.
 
+    Notice that we deprecate the function which can automatically select one most avalaible machine,
+    since this function was only used by Angus, and only supports for Slurm.
+    In the future this can be implemented.
+
     Parameters
     ----------
     mdata : dict
@@ -52,8 +55,8 @@ def convert_mdata(
     task_types : list of string
         Type of tasks, default is ["train", "model_devi", "fp"]
     pool_stages : tuple of string
-        Stages that may be given as a pool; commands that cannot dispatch to
-        a pool should pass an empty tuple.
+        Stages that may be given as a pool; `dpgen run` passes POOL_STAGES,
+        the other commands leave the default empty tuple.
 
     Returns
     -------
@@ -141,6 +144,10 @@ def _check_dispatch_options(dispatch, task_types):
 def _check_pool(stage, entries, stage_options):
     """Check one machine pool and return it with defaults filled in.
 
+    Checking uses only dpdispatcher's dargs schemas: nothing is
+    instantiated, so no connection is opened and no file or directory is
+    made, local or remote.
+
     Parameters
     ----------
     stage : str
@@ -157,6 +164,8 @@ def _check_pool(stage, entries, stage_options):
          "check_interval": ...}; every entry has "name", "max_jobs",
          "accept" and the resolved "group_size" filled in.
     """
+    machine_schema = Machine.arginfo()
+    resources_schema = Resources.arginfo(detail_kwargs=True)
     names = set()
     checked_entries = []
     for pos, entry in enumerate(entries):
@@ -232,14 +241,26 @@ def _check_pool(stage, entries, stage_options):
             raise bad(
                 f"field 'group_size' should be an integer, got {entry['group_size']!r}"
             )
-        # check machine and resources with dpdispatcher's own argument
-        # checking, the same way they are read when the stage dispatches,
-        # so a typo inside an entry is reported now and not hours later.
+        # machine and resources against dpdispatcher's argument schema, in
+        # strict mode: a typo is reported at startup, not hours later.  The
+        # resources are checked with the backend keys of this entry's own
+        # machine batch_type.
         try:
-            Machine.load_from_dict(entry["machine"])
-            Resources.load_from_dict(entry["resources"])
+            machine_dict = machine_schema.normalize_value(
+                entry["machine"], trim_pattern="_*"
+            )
+            machine_schema.check_value(machine_dict, strict=True)
         except Exception as e:
-            raise bad(f"invalid 'machine'/'resources' for dpdispatcher: {e}") from e
+            raise bad(f"invalid 'machine' for dpdispatcher: {e}") from e
+        resources_dict = dict(entry["resources"])
+        resources_dict["batch_type"] = machine_dict["batch_type"]
+        try:
+            resources_dict = resources_schema.normalize_value(
+                resources_dict, trim_pattern="_*"
+            )
+            resources_schema.check_value(resources_dict, strict=True)
+        except Exception as e:
+            raise bad(f"invalid 'resources' for dpdispatcher: {e}") from e
         # the same group_size rule as the legacy keys above
         group_size = entry["resources"].get("group_size", 1)
         if group_size == 1:

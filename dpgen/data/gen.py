@@ -1479,7 +1479,7 @@ def gen_init_bulk(args):
     if args.MACHINE is not None:
         mdata = load_file(args.MACHINE)
         # Selecting a proper machine
-        mdata = convert_mdata(mdata, ["fp"], pool_stages=())
+        mdata = convert_mdata(mdata, ["fp"])
         # disp = make_dispatcher(mdata["fp_machine"])
 
     # Decide work path

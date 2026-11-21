@@ -90,7 +90,7 @@ from dpgen.generator.lib.vasp import (
     write_incar_dict,
 )
 from dpgen.generator.post_fp import post_fp_dpdata
-from dpgen.remote.decide_machine import convert_mdata
+from dpgen.remote.decide_machine import POOL_STAGES, convert_mdata
 from dpgen.util import (
     convert_training_data_to_hdf5,
     expand_sys_str,
@@ -5639,7 +5639,7 @@ def run_iter(param_file, machine_file):
             dlog.addHandler(queue_handler)
             listener.start()
     # Convert mdata
-    mdata = convert_mdata(mdata)
+    mdata = convert_mdata(mdata, pool_stages=POOL_STAGES)
     max_tasks = 10000
     numb_task = 9
     record = "record.dpgen"
