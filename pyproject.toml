@@ -27,7 +27,7 @@ dependencies = [
     'custodian',
     'GromacsWrapper>=0.8.0',
     'GromacsWrapper>=0.9.0; python_version >= "3.12"',
-    'dpdispatcher>=0.3.11',
+    'dpdispatcher>=1.1.0,<1.2',
     'netCDF4',
     'dargs>=0.4.0',
     'h5py',
