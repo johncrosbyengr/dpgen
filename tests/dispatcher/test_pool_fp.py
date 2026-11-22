@@ -235,6 +235,42 @@ class FPOnPoolTest(unittest.TestCase):
         post_fp(0, JDATA_VASP)
         self.assertEqual(self.fp_frames(), len(tasks))
 
+    def test_jdata_cvasp_runs_on_the_whole_pool(self):
+        """P7a-fix1: `"cvasp": true` in param.json with entries that say
+        nothing about cvasp.  run_fp marks only the first entry's
+        resources (P2's flatten shares that dict), yet the setting holds
+        for the stage: it runs end to end, and every task's submission
+        forwards cvasp.py - which the local context really sends, as the
+        task folders hold the file make_fp would have copied in.
+        """
+        tasks = self.make_tasks(3, extra_files=("cvasp.py",))
+        mdata = self.machine([self.entry("aa"), self.entry("bb")])
+        jdata = dict(JDATA_VASP, cvasp=True)
+
+        built = []
+        real_submission = pool_module.Submission
+
+        class RecordingSubmission(real_submission):
+            def generate_jobs(self, *args, **kwargs):
+                out = super().generate_jobs(*args, **kwargs)
+                built.extend(self.belonging_tasks)
+                return out
+
+        pool_module.Submission = RecordingSubmission
+        try:
+            run_fp(0, jdata, mdata)
+        finally:
+            pool_module.Submission = real_submission
+
+        self.assertEqual({t.task_work_path for t in built}, set(tasks))
+        for task in built:
+            self.assertIn("cvasp.py", task.forward_files, task.task_work_path)
+        for task in tasks:
+            self.assertEqual(self.runs(task), 1, task)
+            self.assert_labeled(task)
+        post_fp(0, JDATA_VASP)
+        self.assertEqual(self.fp_frames(), len(tasks))
+
     def test_check_fin_rejects_and_the_task_retries_elsewhere(self):
         """check_fin is the pool's task_check: one machine's command
         writes an OUTCAR that _vasp_check_fin rejects, so those tasks
@@ -416,15 +452,18 @@ class FPOnPoolTest(unittest.TestCase):
         self.assert_nothing_ran(tasks)
 
     def test_entries_disagreeing_on_cvasp_stop_the_stage(self):
-        """The cvasp flag of jdata marks the first entry's resources but
-        nobody else's: the entries disagree on the cvasp setting, and
-        run_fp stops before any submission.
+        """Two entries whose resources disagree on cvasp, with no cvasp
+        in jdata: run_fp stops before any submission.  The entries are
+        changed after convert_mdata, which rejects a cvasp key in a pool
+        entry's resources; a pool built in memory can still hold one.
         """
         tasks = self.make_tasks(2)
         mdata = self.machine([self.entry("alpha"), self.entry("beta")])
-        jdata = dict(JDATA_VASP, cvasp=True)
+        entries = mdata["dispatch_pools"]["fp"]["entries"]
+        entries[0]["resources"]["cvasp"] = True
+        entries[1]["resources"]["cvasp"] = False
         with self.assertRaises(ValueError) as ctx:
-            run_fp(0, jdata, mdata)
+            run_fp(0, JDATA_VASP, mdata)
         message = str(ctx.exception)
         self.assertIn("cvasp", message)
         self.assertIn("alpha", message)

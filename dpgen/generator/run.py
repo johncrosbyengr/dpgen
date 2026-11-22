@@ -5184,20 +5184,28 @@ def _wrap_amber_diff_command(fp_command, jdata):
     )
 
 
-def _check_fp_pool_stage_wide(pool):
+def _check_fp_pool_stage_wide(pool, jdata):
     """Stop unless every entry of an fp pool agrees on the settings that
     hold for the whole stage (P7a rule 3): the user file lists and the
     cvasp resource.  `make_fp` placed the files with the first entry's
     values and the pool dispatcher uses one file list for the stage, so
     entries that differ would run with files never staged.  An absent
-    key counts as [] (a file list) or False (cvasp).
+    key counts as [] (a file list) or False (cvasp).  `"cvasp": true` in
+    param.json is the stage's own cvasp setting, and `run_fp` writes it
+    into the first entry's resources only (P2's flatten shares that
+    dict), so there it must not be compared: it is on for every entry,
+    and `run_fp` already added cvasp.py to the stage's forward files
+    (P7a-fix1).
     """
     entries = pool["entries"]
-    stage_wide = (
+    stage_wide = [
         ("user_forward_files", lambda entry: entry.get("user_forward_files", [])),
         ("user_backward_files", lambda entry: entry.get("user_backward_files", [])),
-        ("cvasp", lambda entry: entry["resources"].get("cvasp", False)),
-    )
+    ]
+    if jdata.get("cvasp") is not True:
+        stage_wide.append(
+            ("cvasp", lambda entry: entry["resources"].get("cvasp", False))
+        )
     for name, value_of in stage_wide:
         values = [value_of(entry) for entry in entries]
         if any(value != values[0] for value in values[1:]):
@@ -5255,7 +5263,7 @@ def run_fp_inner(
         # check.  The stage-wide settings are checked before anything is
         # submitted, and the amber/diff wrapping happens in a copy of the
         # pool: mdata and the stored pool are never changed.
-        _check_fp_pool_stage_wide(fp_pool)
+        _check_fp_pool_stage_wide(fp_pool, jdata)
         if fp_style == "amber/diff":
             fp_pool = {
                 **fp_pool,
