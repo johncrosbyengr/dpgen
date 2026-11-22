@@ -47,8 +47,12 @@ reconnects to the same machine dict, a batch whose jobs reached the
 scheduler keeps its remote folder and job IDs and is picked up where
 it stopped, a batch none of whose jobs arrived fails like a failed
 batch, and an entry unreachable for longer than `unreachable_timeout`
-is dropped as in P4a.  P5 routes tasks to chosen entries, and P7a/P7b
-connect the dispatcher to the fp and model_devi steps.
+is dropped as in P4a.  P5 routes tasks by the entries' `accept` rules
+(finding A4): a batch carries only tasks its entry accepts, the stage
+stops before its first submission when a queued task has no accepting
+entry, and when every entry accepting some task is dropped, the other
+tasks carry on to the end and the stage then stops naming those tasks.
+P7a/P7b connect the dispatcher to the fp and model_devi steps.
 """
 
 import glob
@@ -60,6 +64,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import dpdata
 from dpdispatcher import Machine, Resources, Submission, Task
 from dpdispatcher.utils.job_status import JobStatus
 
@@ -82,6 +87,71 @@ MAX_PAUSE = 1800.0
 # How long an entry may stay unreachable before the stage gives up on
 # it (P4b rule 8), unless the stage's dispatch options say otherwise.
 DEFAULT_UNREACHABLE_TIMEOUT = 7200
+
+# The structure file whose atom count decides routing (P5), per stage,
+# with the dpdata format that reads it.  Any other stage, a task folder
+# without that file, or a file dpdata cannot parse leaves the task's
+# atom count unknown.
+_STAGE_STRUCTURE_FILE = {
+    "fp": ("POSCAR", "vasp/poscar"),
+    "model_devi": ("conf.lmp", "lammps/lmp"),
+}
+
+
+def task_properties(stage: str, stage_dir, task: str) -> tuple:
+    """(system index, atom count) of a task folder; None where unknown.
+
+    The system index is the first number of DP-GEN's task folder name
+    (`task.SSS.FFFFFF` in both stages); a name without one has none.
+    The atom count comes from the task's structure file - `POSCAR` for
+    VASP-style fp tasks, the LAMMPS data file `conf.lmp` for model_devi
+    - read with dpdata, the reader DP-GEN uses for these files
+    already.  Another fp style, a missing file or an unreadable one
+    gives an unknown atom count.  The caller reads a file once per run
+    of the stage; nothing here caches.
+    """
+    parts = os.path.basename(os.path.normpath(os.fspath(task))).split(".")
+    sys_idx = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+    natoms = None
+    structure = _STAGE_STRUCTURE_FILE.get(stage)
+    if structure is not None:
+        name, fmt = structure
+        try:
+            system = dpdata.System(os.path.join(stage_dir, task, name), fmt=fmt)
+            natoms = int(system.get_natoms())
+        except Exception:
+            natoms = None
+    return sys_idx, natoms
+
+
+def accepts_task(accept: dict, sys_idx, natoms) -> bool:
+    """Whether a pool entry's `accept` rule takes a task (P5 rule 1).
+
+    An entry accepts a task when every key the rule gives matches: no
+    rule accepts every task; `sys_idx` must contain the task's system
+    index and `natoms_min`/`natoms_max` bound its atom count
+    (inclusive).  A task with an unknown system index matches only
+    entries without `sys_idx`; one with an unknown atom count matches
+    only entries that set neither `natoms_min` nor `natoms_max`.
+    """
+    if "sys_idx" in accept and (sys_idx is None or sys_idx not in accept["sys_idx"]):
+        return False
+    lo = accept.get("natoms_min")
+    hi = accept.get("natoms_max")
+    if lo is not None and (natoms is None or natoms < lo):
+        return False
+    if hi is not None and (natoms is None or natoms > hi):
+        return False
+    return True
+
+
+def _accept_text(accept: dict) -> str:
+    """One line naming what an entry's rule accepts, for the stage's
+    error about tasks no entry takes.
+    """
+    if not accept:
+        return "every task"
+    return ", ".join(f"{key} {value}" for key, value in sorted(accept.items()))
 
 
 def run_stage_on_pool(
@@ -110,6 +180,9 @@ def run_stage_on_pool(
         "disable_after", "check_interval", "unreachable_timeout"}; each
         entry has "name", "max_jobs", "accept", the resolved "group_size",
         and the entry's "command", "machine" and "resources" as given.
+        An entry gets only the tasks its "accept" rule matches (P5):
+        "sys_idx" (a list of system indices), "natoms_min" and
+        "natoms_max" (inclusive); no "accept" accepts every task.
     stage_dir : str or os.PathLike
         The stage folder; it roots the task paths and becomes the absolute
         local root of every submission, never the process cwd.
@@ -147,8 +220,13 @@ def run_stage_on_pool(
         When tasks cannot finish: a task failed in `max_attempts`
         batches, or every entry was dropped while tasks remained (P4a).
         The message names those tasks, the entries they were tried on
-        and every dropped entry's last error.  A dispatch record that
-        cannot be read or understood raises this too.
+        and every dropped entry's last error.  Also when a queued task
+        has no entry that accepts it: before the first submission, or
+        after the other tasks carried on to the end once every entry
+        accepting it was dropped (P5); the message then lists those
+        tasks with their system index and atom count and every entry's
+        rule.  A dispatch record that cannot be read or understood
+        raises this too.
     """
     return _PoolDispatcher(
         stage,
@@ -174,6 +252,7 @@ class _Entry:
     resources: dict
     max_jobs: int
     group_size: int
+    accept: dict = field(default_factory=dict)
     machine: Any = field(default=None, repr=False)
 
 
@@ -269,6 +348,12 @@ class _PoolDispatcher:
         self._last_conn_error = {entry.name: None for entry in self.entries}
         self._reopen_pending = {entry.name: [] for entry in self.entries}
         self._pending_clean = {}
+        # P5's view of the tasks: (system index, atom count) per task, read
+        # once per task when an entry's accept rule needs it, and the tasks
+        # whose accepting entries all got dropped this run (rule 4); they
+        # leave the queue and end the stage with an error of their own
+        self._task_props_cache = {}
+        self._unplaceable = set()
         self._stats = {}  # run()'s counters, set when run() starts
         self._queue = None  # run()'s task queue, set when the loop starts
         self.forward_common_files = list(forward_common_files or [])
@@ -329,6 +414,7 @@ class _PoolDispatcher:
             resources=dict(entry["resources"]),
             max_jobs=max_jobs,
             group_size=group_size,
+            accept=_checked_accept(name, entry.get("accept", {})),
         )
 
     # ------------------------------------------------------------------ run
@@ -376,8 +462,10 @@ class _PoolDispatcher:
         queue, inflight, busy = self._reopen_batches(stats)
         self._queue = queue  # _batch_start_failed requeues into it
         attempts = self._record["attempts"]
+        self._check_placeable(queue)  # P5 rule 3, before any submission
 
         while queue or inflight or self._reopen_pending_count():
+            self._collect_unplaceable(queue)  # P5 rule 4, entries dropped
             if queue and not inflight and not self._has_active():
                 # every entry got dropped while tasks were still waiting
                 raise RuntimeError(self._no_active_error(queue))
@@ -389,8 +477,10 @@ class _PoolDispatcher:
                 # "or waits" cannot end)
                 self._dispatch_pass(queue, inflight, busy, stats, relaxed=True)
             if not inflight:
-                if queue and self._has_ready():
-                    # the next pass's dispatch keeps things moving (P3a)
+                if queue and self._has_ready_for(queue):
+                    # the next pass's dispatch keeps things moving (P3a);
+                    # with routing, only an entry that accepts a queued
+                    # task counts as able to move it (P5 rule 5)
                     pass
                 elif queue or self._reopen_pending_count():
                     # work waits on paused entries and reconnects: sleep
@@ -408,6 +498,12 @@ class _PoolDispatcher:
                     inflight.remove(batch)
                     busy.discard(entry.index)
 
+        if self._unplaceable:
+            # P5 rule 4: the tasks no active entry accepts waited out
+            # the rest of the stage; it stops with them now
+            raise RuntimeError(
+                self._unplaceable_message(sorted(self._unplaceable), True)
+            )
         self._log_summary(stats)
         return stats
 
@@ -416,12 +512,14 @@ class _PoolDispatcher:
     def _dispatch_pass(self, queue, inflight, busy, stats, relaxed=False) -> bool:
         """Let every free entry take its next tasks; True if a batch started.
 
-        An entry skips the tasks another active entry already failed (P4a
-        rule 2): it takes other queued tasks instead, or waits.  A relaxed
-        pass ignores the skips when a pass would otherwise start nothing.
-        A paused entry takes nothing (P4b rule 2), and a batch whose jobs
-        never reached the scheduler is released by `_start_batch` and
-        does not enter the loop's in-flight list (P4b rule 5).
+        An entry takes only tasks it accepts (P5 rule 2) and skips the
+        tasks another accepting active entry already failed (P4a rule 2):
+        it takes other queued tasks instead, or waits.  A relaxed pass
+        ignores the skips when a pass would otherwise start nothing, but
+        never the acceptance.  A paused entry takes nothing (P4b rule 2),
+        and a batch whose jobs never reached the scheduler is released by
+        `_start_batch` and does not enter the loop's in-flight list
+        (P4b rule 5).
         """
         started = False
         for entry in self.entries:
@@ -451,32 +549,137 @@ class _PoolDispatcher:
     def _take_tasks(self, entry, queue, capacity, relaxed) -> tuple:
         """Pop this entry's next tasks from the queue, keeping order.
 
-        While another active entry exists the entry leaves tasks it
-        already failed to that entry (P4a rule 2): it takes other queued
-        tasks instead, or waits.  Without another entry - or on a
-        relaxed pass - it takes the head of the queue, retried tasks
-        included, as a single-machine stage does.
+        Only tasks the entry accepts are taken at all (P5 rule 2; an
+        entry that accepts nothing in the queue simply takes no batch).
+        While another active entry that accepts a task exists the entry
+        leaves tasks it already failed to that entry (P4a rule 2): it
+        takes other queued tasks instead, or waits.  Without such an
+        entry - or on a relaxed pass - it takes the head of the queue
+        it accepts, retried tasks included, as a single-machine stage
+        does.
         """
-        if relaxed or not self._other_active(entry):
-            take = list(queue)[:capacity]
-        else:
-            take = [
-                task for task in queue if entry.index not in self._avoided.get(task, ())
-            ][:capacity]
+        take = []
+        for task in queue:
+            if not self._entry_accepts(entry, task):
+                continue
+            if (
+                not relaxed
+                and entry.index in self._avoided.get(task, ())
+                and self._other_accepting_active(entry, task)
+            ):
+                continue
+            take.append(task)
+            if len(take) >= capacity:
+                break
         taken = set(take)
         rest = [task for task in queue if task not in taken]
         queue.clear()
         queue.extend(rest)
         return tuple(take)
 
-    def _other_active(self, entry) -> bool:
-        """Another active entry than this one (P4a rule 2's condition)."""
+    def _other_accepting_active(self, entry, task) -> bool:
+        """Another active entry that accepts this task (P4a rule 2's
+        condition, read through the routing of P5).
+        """
         return any(
-            e.index != entry.index and self._active[e.name] for e in self.entries
+            e.index != entry.index
+            and self._active[e.name]
+            and self._entry_accepts(e, task)
+            for e in self.entries
         )
 
     def _has_active(self) -> bool:
         return any(self._active[entry.name] for entry in self.entries)
+
+    # ------------------------------------------------- routing (P5)
+
+    def _task_props(self, task) -> tuple:
+        """(system index, atom count) of a task, its files read once per
+        run of the stage (rule 1).
+        """
+        props = self._task_props_cache.get(task)
+        if props is None:
+            props = task_properties(self.stage, self.stage_dir, task)
+            self._task_props_cache[task] = props
+        return props
+
+    def _entry_accepts(self, entry, task) -> bool:
+        """Whether this entry accepts this task: its `accept` rule (a
+        module-level dict, as P2 stores it) against the task's system
+        index and atom count.  An entry without a rule accepts
+        everything, and its task's files are then never read.
+        """
+        if not entry.accept:
+            return True
+        sys_idx, natoms = self._task_props(task)
+        return accepts_task(entry.accept, sys_idx, natoms)
+
+    def _any_active_accepts(self, task) -> bool:
+        """Whether some active entry accepts this task.  A paused entry
+        is active (P4b rule 10), so a task only it accepts waits for
+        the pause to end rather than counting as unplaceable (P5 rule 2).
+        """
+        return any(
+            self._active[entry.name] and self._entry_accepts(entry, task)
+            for entry in self.entries
+        )
+
+    def _check_placeable(self, queue) -> None:
+        """Rule 3: before the first submission, every queued task needs
+        an entry that accepts it; a task without one stops the stage.
+        Batches reattached from the record are already placed and are
+        not checked.  No entry is dropped yet here (a rerun starts every
+        entry active, P4a rule 5), so all entries count.
+        """
+        unplaceable = [task for task in queue if not self._any_active_accepts(task)]
+        if unplaceable:
+            raise RuntimeError(self._unplaceable_message(unplaceable, False))
+
+    def _collect_unplaceable(self, queue) -> None:
+        """Rule 4: with every entry accepting a queued task dropped, the
+        task cannot run again; it leaves the queue for the stage's end,
+        where it is reported, while the other tasks carry on.  With no
+        active entry at all the queue is left as it is: P4a's error for
+        every entry dropped still applies.
+        """
+        if not self._has_active():
+            return
+        for task in [task for task in queue if not self._any_active_accepts(task)]:
+            queue.remove(task)
+            self._unplaceable.add(task)
+
+    def _unplaceable_message(self, tasks, during_run) -> str:
+        """The tasks no entry accepts, with their system index and atom
+        count and every entry's rule; once the run is under way (the
+        entries dropped mid-run), also where each task was tried and the
+        dropped entries' last errors, as P4a's message parts.
+        """
+        if during_run:
+            lines = [
+                f"{self.stage}: the stage stops with {len(tasks)} task(s) no "
+                "active entry accepts"
+            ]
+        else:
+            lines = [
+                f"{self.stage}: the stage stops before the first submission: "
+                f"{len(tasks)} task(s) no entry accepts"
+            ]
+        for task in sorted(tasks):
+            sys_idx, natoms = self._task_props(task)
+            line = (
+                f"    {task}: system {sys_idx if sys_idx is not None else 'unknown'}, "
+                f"natoms {natoms if natoms is not None else 'unknown'}"
+            )
+            if during_run:
+                line += f"; was tried on: {self._tried_text(task)}"
+            lines.append(line)
+        for entry in self.entries:
+            lines.append(
+                f"    entry '{entry.name}' accepts: {_accept_text(entry.accept)}"
+            )
+        if during_run:
+            lines.extend(self._dropped_lines())
+        return "\n".join(lines)
 
     # ------------------------------------------------- entry trouble (P4b)
 
@@ -495,8 +698,17 @@ class _PoolDispatcher:
             and self._retry_at[entry.name] is None
         )
 
-    def _has_ready(self) -> bool:
-        return any(self._ready(entry) for entry in self.entries)
+    def _has_ready_for(self, queue) -> bool:
+        """Whether some ready entry has a task it accepts in the queue:
+        a pass now can start work.  If none can, the loop sleeps for the
+        paused entries instead of turning on entries that take no batch
+        (P5 rule 5) - without routing an entry ready for nothing kept
+        the loop from sleeping at all.
+        """
+        return any(
+            self._ready(entry) and any(self._entry_accepts(entry, t) for t in queue)
+            for entry in self.entries
+        )
 
     def _reopen_pending_count(self) -> int:
         return sum(len(recs) for recs in self._reopen_pending.values())
@@ -1391,3 +1603,43 @@ class _PoolDispatcher:
 
 def _is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _checked_accept(name, accept) -> dict:
+    """The entry's routing rule, checked as P2 checks it (the dispatcher
+    re-checks what it reads, as it does for `max_jobs`).
+    """
+    if not isinstance(accept, dict):
+        raise ValueError(
+            f"pool entry '{name}' field 'accept' should be an object, got {accept!r}"
+        )
+    checked = {}
+    for key, value in accept.items():
+        if key == "sys_idx":
+            if not isinstance(value, list) or any(not _is_int(v) for v in value):
+                raise ValueError(
+                    f"pool entry '{name}' accept 'sys_idx' should be a list of "
+                    f"integers, got {value!r}"
+                )
+        elif key in ("natoms_min", "natoms_max"):
+            if not _is_int(value):
+                raise ValueError(
+                    f"pool entry '{name}' accept '{key}' should be an integer, "
+                    f"got {value!r}"
+                )
+        else:
+            raise ValueError(
+                f"pool entry '{name}' accept key '{key}' is unknown (known keys: "
+                "sys_idx, natoms_min, natoms_max)"
+            )
+        checked[key] = value
+    if (
+        _is_int(checked.get("natoms_min"))
+        and _is_int(checked.get("natoms_max"))
+        and checked["natoms_min"] > checked["natoms_max"]
+    ):
+        raise ValueError(
+            f"pool entry '{name}' accept natoms_min ({checked['natoms_min']}) "
+            f"is larger than natoms_max ({checked['natoms_max']})"
+        )
+    return checked
