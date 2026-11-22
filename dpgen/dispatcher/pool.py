@@ -31,11 +31,18 @@ readable file.  Running the stage again replays it: finished tasks are
 not run again, an interrupted batch is rebuilt on its entry and picked
 up through dpdispatcher's own recovery, and a batch that cannot be
 rebuilt is dropped with a warning naming its remote folder and job IDs
-(P3b).  P4 replaces the minimal failure rule (a failed batch returns its
-unfinished tasks; after `max_attempts` failed tries of the same task the
-stage stops), P5 routes tasks to chosen entries, and P7a/P7b connect the
-dispatcher to the fp and model_devi steps.  `disable_after` is carried
-through the pool but unused until P4.
+(P3b).  P4a makes one entry's failures local to that entry (finding D1):
+pool machines default to dpdispatcher's `retry_count` 0, so a failing
+job returns to the dispatcher at once instead of burning runs on the
+same machine; a failed batch's unfinished tasks are retried on another
+entry while one exists; and an entry whose last `disable_after` batches
+all failed gets no more work for the rest of the run, with a warning
+naming its last error.  The stage stops only when a task exhausts
+`max_attempts` or every entry is dropped while tasks remain, and the
+error then names the tasks, the entries they were tried on and the
+dropped entries' last errors.  P4b adds connection-error handling, P5
+routes tasks to chosen entries, and P7a/P7b connect the dispatcher to
+the fp and model_devi steps.
 """
 
 import glob
@@ -123,8 +130,10 @@ def run_stage_on_pool(
         differ from the dispatch record of an earlier run (P3b) - the
         message names the added and removed tasks.
     RuntimeError
-        When a task has failed in `max_attempts` batches; the message
-        names the tasks that cannot finish.  A dispatch record that
+        When tasks cannot finish: a task failed in `max_attempts`
+        batches, or every entry was dropped while tasks remained (P4a).
+        The message names those tasks, the entries they were tried on
+        and every dropped entry's last error.  A dispatch record that
         cannot be read or understood raises this too.
     """
     return _PoolDispatcher(
@@ -214,10 +223,18 @@ class _PoolDispatcher:
         self.check_interval = self._positive_option(
             pool.get("check_interval", 30), "check_interval"
         )
-        # carried for P4 (stop using an entry after repeated failures)
+        # an entry whose last this-many batches all failed gets no more
+        # work for the rest of the run (P4a)
         self.disable_after = self._positive_option(
             pool.get("disable_after", 2), "disable_after"
         )
+        # P4a's view of the pool, within one run only: a rerun starts
+        # every entry active again (rule 5), so none of this is recorded
+        self._active = {entry.name: True for entry in self.entries}
+        self._failed_streak = {entry.name: 0 for entry in self.entries}
+        self._dropped = {}  # entry name -> last error, dropped this run
+        self._avoided = {}  # task -> indices of entries that failed it
+        self._tried = {}  # task -> entry names it ran on, in order
         self.forward_common_files = list(forward_common_files or [])
         self.forward_files = list(forward_files or [])
         self.backward_files = list(backward_files or [])
@@ -310,32 +327,27 @@ class _PoolDispatcher:
         # one machine object (one connection) per entry, for the whole stage
         for entry in self.entries:
             machine_dict = dict(entry.machine_dict)
+            # a pool's failed jobs come back to the dispatcher at once
+            # instead of being resubmitted on the same machine up to
+            # dpdispatcher's default retry_count (P4a rule 1); an entry
+            # that sets retry_count keeps its value
+            machine_dict.setdefault("retry_count", 0)
             machine_dict["local_root"] = self.stage_dir
             entry.machine = Machine.load_from_dict(machine_dict)
 
         queue, inflight, busy = self._reopen_batches(stats)
         attempts = self._record["attempts"]
-        next_batch_id = self._record["next_batch"]
 
         while queue or inflight:
-            for entry in self.entries:
-                if entry.index in busy or not queue:
-                    continue
-                capacity = entry.max_jobs * entry.group_size
-                batch_tasks = tuple(
-                    queue.popleft() for _ in range(min(capacity, len(queue)))
-                )
-                batch = _Batch(
-                    stage=self.stage,
-                    batch_id=next_batch_id,
-                    entry_index=entry.index,
-                    tasks=batch_tasks,
-                )
-                next_batch_id += 1
-                self._record["next_batch"] = next_batch_id
-                self._start_batch(batch, stats)
-                inflight.append(batch)
-                busy.add(entry.index)
+            if queue and not inflight and not self._has_active():
+                # every entry got dropped while tasks were still waiting
+                raise RuntimeError(self._no_active_error(queue))
+            started = self._dispatch_pass(queue, inflight, busy, stats)
+            if not started and queue and not inflight and self._has_active():
+                # every waiting task was failed by every active entry;
+                # somebody must try it again rather than spin (rule 2's
+                # "or waits" cannot end)
+                self._dispatch_pass(queue, inflight, busy, stats, relaxed=True)
             if not inflight:
                 continue
             time.sleep(self.check_interval)
@@ -348,6 +360,68 @@ class _PoolDispatcher:
 
         self._log_summary(stats)
         return stats
+
+    # ------------------------------------------------------------ dispatch
+
+    def _dispatch_pass(self, queue, inflight, busy, stats, relaxed=False) -> bool:
+        """Let every free entry take its next tasks; True if a batch started.
+
+        An entry skips the tasks another active entry already failed (P4a
+        rule 2): it takes other queued tasks instead, or waits.  A relaxed
+        pass ignores the skips when a pass would otherwise start nothing.
+        """
+        started = False
+        for entry in self.entries:
+            if not self._active[entry.name] or entry.index in busy or not queue:
+                continue
+            capacity = entry.max_jobs * entry.group_size
+            batch_tasks = self._take_tasks(entry, queue, capacity, relaxed)
+            if not batch_tasks:
+                continue
+            batch = _Batch(
+                stage=self.stage,
+                batch_id=self._record["next_batch"],
+                entry_index=entry.index,
+                tasks=batch_tasks,
+            )
+            self._record["next_batch"] += 1
+            for task in batch_tasks:
+                self._tried.setdefault(task, []).append(entry.name)
+            self._start_batch(batch, stats)
+            inflight.append(batch)
+            busy.add(entry.index)
+            started = True
+        return started
+
+    def _take_tasks(self, entry, queue, capacity, relaxed) -> tuple:
+        """Pop this entry's next tasks from the queue, keeping order.
+
+        While another active entry exists the entry leaves tasks it
+        already failed to that entry (P4a rule 2): it takes other queued
+        tasks instead, or waits.  Without another entry - or on a
+        relaxed pass - it takes the head of the queue, retried tasks
+        included, as a single-machine stage does.
+        """
+        if relaxed or not self._other_active(entry):
+            take = list(queue)[:capacity]
+        else:
+            take = [
+                task for task in queue if entry.index not in self._avoided.get(task, ())
+            ][:capacity]
+        taken = set(take)
+        rest = [task for task in queue if task not in taken]
+        queue.clear()
+        queue.extend(rest)
+        return tuple(take)
+
+    def _other_active(self, entry) -> bool:
+        """Another active entry than this one (P4a rule 2's condition)."""
+        return any(
+            e.index != entry.index and self._active[e.name] for e in self.entries
+        )
+
+    def _has_active(self) -> bool:
+        return any(self._active[entry.name] for entry in self.entries)
 
     # ------------------------------------------------------- restart record
 
@@ -405,12 +479,14 @@ class _PoolDispatcher:
         known = set(tasks)
         numbers = [rec["batch"] + 1 for rec in in_flight]
         numbers.append(int(data.get("next_batch", 0)))
-        record_attempts = data.get("attempts", {})
         return {
             "version": 1,
             "tasks": list(tasks),
             "finished": {task for task in data.get("finished", []) if task in known},
-            "attempts": {task: int(record_attempts.get(task, 0)) for task in tasks},
+            # attempts count within one run of the stage (P4a rule 5): a
+            # rerun starts every unfinished task's max_attempts budget
+            # afresh, so the record's attempts are not carried over
+            "attempts": dict.fromkeys(tasks, 0),
             # numbering never reuses a batch: continue after the highest
             # number the record mentions (P3b rule 6)
             "next_batch": max(numbers),
@@ -497,6 +573,8 @@ class _PoolDispatcher:
             f"{self.stage}: entry '{entry.name}' batch {batch.label} restarts: "
             f"reattaching to {len(batch.tasks)} tasks"
         )
+        for task in batch.tasks:
+            self._tried.setdefault(task, []).append(entry.name)
         self._bind(batch)
         batch.submission.try_recover_from_json()
         batch.submission.update_submission_state()
@@ -527,17 +605,18 @@ class _PoolDispatcher:
             "failed attempt."
         )
         self._record["in_flight"].remove(rec)
+        entry = self._entry_by_name(rec["entry"])
         gave_up = []
         for task in rec["tasks"]:
+            self._tried.setdefault(task, []).append(rec["entry"])
+            if entry is not None:
+                self._avoided.setdefault(task, set()).add(entry.index)
             self._record["attempts"][task] += 1
             if self._record["attempts"][task] >= self.max_attempts:
                 gave_up.append(task)
         self._write_record()
         if gave_up:
-            raise RuntimeError(
-                f"{self.stage}: task(s) {', '.join(sorted(gave_up))} did not finish "
-                f"in {self.max_attempts} batches"
-            )
+            raise RuntimeError(self._gave_up_message(gave_up))
 
     def _entry_by_name(self, name):
         for entry in self.entries:
@@ -646,6 +725,15 @@ class _PoolDispatcher:
         submission.handle_unexpected_submission_state(continue_on_failure=True)
         # keep the record's job IDs and states current (P3b)
         submission.submission_to_json()
+        # an entry that sets retry_count: dpdispatcher may have resubmitted
+        # a job inside this poll, under a new scheduler ID - the record
+        # follows it, so a warning about jobs left behind names the jobs
+        # that are really there (P4a rule 6)
+        job_ids = self._job_ids(submission)
+        rec = self._inflight_rec(batch)
+        if job_ids != rec["job_ids"]:
+            rec["job_ids"] = job_ids
+            self._write_record()
         return submission.check_all_finished()
 
     def _finish_batch(self, batch: _Batch, queue: deque, attempts: dict, stats: dict):
@@ -705,6 +793,7 @@ class _PoolDispatcher:
         # ever touches this batch's own folder.
         submission.clean_jobs()
         if not unfinished:
+            self._failed_streak[entry.name] = 0  # a success resets the count
             dlog.info(
                 f"{self.stage}: entry '{entry.name}' batch {batch.label} succeeded "
                 f"in {duration:.1f}s: {len(finished)} tasks"
@@ -712,20 +801,108 @@ class _PoolDispatcher:
             return
 
         stats[entry.name]["failures"] += 1
+        for task in unfinished:
+            self._avoided.setdefault(task, set()).add(entry.index)
+        # the entry's failure streak and its last error; a streak of
+        # disable_after failed batches drops it for the rest of the run
+        self._judge_entry(entry, self._batch_error(submission, unfinished))
         dlog.info(
             f"{self.stage}: entry '{entry.name}' batch {batch.label} failed "
             f"in {duration:.1f}s: {len(finished)}/{len(batch.tasks)} tasks finished, "
             f"{len(unfinished)} returned to the queue"
         )
         if gave_up:
-            raise RuntimeError(
-                f"{self.stage}: task(s) {', '.join(sorted(gave_up))} did not finish "
-                f"in {self.max_attempts} batches"
-            )
-        # unfinished tasks go back at the HEAD of the queue, so a healthy
-        # entry retries them before any entry grabs fresh work again (P4
-        # refines what happens between the retries)
+            raise RuntimeError(self._gave_up_message(gave_up))
+        # unfinished tasks go back at the HEAD of the queue; the entry
+        # that failed them skips them while another active entry exists
+        # (P4a rule 2), so a healthy entry retries them before any entry
+        # grabs fresh work again
         queue.extendleft(reversed(unfinished))
+
+    # ------------------------------------------------- entry health (P4a)
+
+    def _judge_entry(self, entry, last_error: str) -> None:
+        """Count a failed batch against the entry; drop it after enough.
+
+        An entry whose last `disable_after` batches all failed gets no
+        more work for the rest of this run; the warning names it and its
+        last error (P4a rule 3).  A success reset the streak in
+        `_finish_batch`; dropping never touches a batch still in flight,
+        because a drop happens when the entry has just finished one.
+        """
+        self._failed_streak[entry.name] += 1
+        if self._failed_streak[entry.name] >= self.disable_after:
+            self._active[entry.name] = False
+            self._dropped[entry.name] = last_error
+            dlog.warning(
+                f"{self.stage}: entry '{entry.name}' is dropped after "
+                f"{self._failed_streak[entry.name]} failed batches; "
+                f"last error: {last_error}"
+            )
+
+    def _batch_error(self, submission, unfinished) -> str:
+        """One sentence on why a batch failed, from what is on disk.
+
+        A failing job's stderr excerpt, as P3a-fix1's
+        `try_download_error_info` left it in the stage folder; for jobs
+        that succeeded but delivered nothing (or whose task_check said
+        no), a sentence saying so.
+        """
+        for job in reversed(submission.belonging_jobs):
+            if job.job_state in (JobStatus.failed, JobStatus.terminated):
+                path = os.path.join(self.stage_dir, job.job_hash + "_last_err_file")
+                try:
+                    with open(path) as fp:
+                        content = fp.read().strip()
+                except OSError:
+                    content = ""
+                if content:
+                    return content
+                return (
+                    f"job {job.job_id} failed without recorded stderr "
+                    "(no errlog was set)"
+                )
+        missing = [task for task in unfinished if not self._results_present(task)]
+        if missing:
+            return (
+                f"the jobs finished but results are missing for: {', '.join(missing)}"
+            )
+        return "the jobs finished but the task check rejected their results"
+
+    def _dropped_lines(self) -> list:
+        """The run's dropped entries with their last errors (rule 4)."""
+        return [
+            f"    entry '{name}' dropped after {self.disable_after} failed "
+            f"batches; last error: {error}"
+            for name, error in sorted(self._dropped.items())
+        ]
+
+    def _gave_up_message(self, gave_up) -> str:
+        """The tasks that used up max_attempts, where they were tried."""
+        lines = [
+            f"{self.stage}: task(s) {', '.join(sorted(gave_up))} did not finish in "
+            f"{self.max_attempts} batches"
+        ]
+        for task in sorted(gave_up):
+            lines.append(f"    {task} was tried on: {self._tried_text(task)}")
+        lines.extend(self._dropped_lines())
+        return "\n".join(lines)
+
+    def _no_active_error(self, queue) -> str:
+        """Every entry dropped while tasks remain (P4a rule 4)."""
+        remaining = sorted(queue)
+        lines = [
+            f"{self.stage}: the stage stops with {len(remaining)} tasks unfinished "
+            "and every entry dropped"
+        ]
+        for task in remaining:
+            lines.append(f"    {task} was tried on: {self._tried_text(task)}")
+        lines.extend(self._dropped_lines())
+        return "\n".join(lines)
+
+    def _tried_text(self, task) -> str:
+        names = self._tried.get(task)
+        return ", ".join(names) if names else "no entry"
 
     # --------------------------------------------------------------- helpers
 
