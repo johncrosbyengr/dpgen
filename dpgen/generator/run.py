@@ -3094,6 +3094,87 @@ def _make_model_devi_amber(
             os.chdir(cwd_)
 
 
+def _model_devi_commands(
+    model_devi_exec, model_devi_engine, jdata, iter_index, cur_job, model_names
+):
+    """The per-task command list of the model_devi stage for the engine
+    executable `model_devi_exec` (P7b rule 2): the stage's
+    `model_devi_command` on the single-machine path, and each entry's own
+    `command` on the pool path, where the pool dispatcher needs exactly
+    one command per entry.  The per-task file lists do not depend on the
+    command and stay in `run_md_model_devi`.
+    """
+    if model_devi_engine == "lammps":
+        nbeads = jdata["model_devi_jobs"][iter_index].get("nbeads")
+        if nbeads is None:
+            command = f"{{ if [ ! -f dpgen.restart.10000 ]; then {model_devi_exec} -i input.lammps -v restart 0; else {model_devi_exec} -i input.lammps -v restart 1; fi }}"
+        else:
+            command = f"{{ all_exist=true; for i in $(seq -w 1 {nbeads}); do [[ ! -f dpgen.restart${{i}}.10000 ]] && {{ all_exist=false; break; }}; done; $all_exist && {{ {model_devi_exec} -p {nbeads}x1 -i input.lammps -v restart 1; }} || {{ {model_devi_exec} -p {nbeads}x1 -i input.lammps -v restart 0; }} }}"
+        command = f"/bin/bash -c {shlex.quote(command)}"
+        commands = [command]
+    elif model_devi_engine == "gromacs":
+        gromacs_settings = jdata.get("gromacs_settings", {})
+        mdp_filename = gromacs_settings.get("mdp_filename", "md.mdp")
+        topol_filename = gromacs_settings.get("topol_filename", "processed.top")
+        conf_filename = gromacs_settings.get("conf_filename", "conf.gro")
+        ref_filename = gromacs_settings.get("ref_filename", "em.tpr")
+        ndx_filename = gromacs_settings.get("ndx_filename", "")
+        deffnm = gromacs_settings.get("deffnm", "deepmd")
+        maxwarn = gromacs_settings.get("maxwarn", 1)
+        traj_filename = gromacs_settings.get("traj_filename", "deepmd_traj.gro")
+        grp_name = gromacs_settings.get("group_name", "Other")
+        trj_freq = cur_job.get("trj_freq", 10)
+
+        command = "%s grompp -f %s -p %s -c %s -o %s -maxwarn %d" % (  # noqa: UP031
+            model_devi_exec,
+            mdp_filename,
+            topol_filename,
+            conf_filename,
+            deffnm,
+            maxwarn,
+        )
+        command += f"&& {model_devi_exec} mdrun -deffnm {deffnm} -cpi"
+        if ndx_filename:
+            command += f'&& echo -e "{grp_name}\\n{grp_name}\\n" | {model_devi_exec} trjconv -s {ref_filename} -f {deffnm}.trr -n {ndx_filename} -o {traj_filename} -pbc mol -ur compact -center'
+        else:
+            command += f'&& echo -e "{grp_name}\\n{grp_name}\\n" | {model_devi_exec} trjconv -s {ref_filename} -f {deffnm}.trr -o {traj_filename} -pbc mol -ur compact -center'
+        command += "&& if [ ! -d traj ]; then \n mkdir traj; fi\n"
+        command += f"python -c \"import dpdata;system = dpdata.System('{traj_filename}', fmt='gromacs/gro'); [system.to_gromacs_gro('traj/%d.gromacstrj' % (i * {trj_freq}), frame_idx=i) for i in range(system.get_nframes())]; system.to_deepmd_npy('traj_deepmd')\""
+        _rel_model_names = " ".join([str(os.path.join("..", ii)) for ii in model_names])
+        command += f"&& dp model-devi -m {_rel_model_names} -s traj_deepmd -o model_devi.out -f {trj_freq}"
+        del _rel_model_names
+        commands = [command]
+    elif model_devi_engine == "amber":
+        commands = [
+            ("TASK=$(basename $(pwd)) && SYS1=${TASK:5:3} && SYS=$((10#$SYS1)) && ")
+            + model_devi_exec
+            + (
+                " -O -p ../qmmm$SYS.parm7 -c init.rst7 -i ../init$SYS.mdin -o rc.mdout -r rc.rst7 -x rc.nc -inf rc.mdinfo -ref init.rst7"
+            )
+        ]
+    else:
+        # unknown engine: run_md_model_devi's file-list branch already
+        # failed on undefined forward_files before the commands are made
+        commands = []
+    return commands
+
+
+def _check_model_devi_pool_stage_wide(pool):
+    """Stop unless every entry of a model_devi pool agrees on the settings
+    that hold for the whole stage (P7b rule 3): the two user file lists,
+    which the pool dispatcher takes from the first entry as the stage's
+    own.  Unlike fp, model_devi has no stage-wide resource setting.
+    """
+    _check_pool_stage_wide(
+        pool,
+        "model_devi",
+        [
+            ("user_forward_files", lambda entry: entry.get("user_forward_files", [])),
+            ("user_backward_files", lambda entry: entry.get("user_backward_files", [])),
+        ],
+    )
+
+
 def run_md_model_devi(iter_index, jdata, mdata):
     # rmdlog.info("This module has been run !")
     model_devi_exec = mdata["model_devi_command"]
@@ -3134,13 +3215,6 @@ def run_md_model_devi(iter_index, jdata, mdata):
     model_devi_engine = jdata.get("model_devi_engine", "lammps")
     if model_devi_engine == "lammps":
         nbeads = jdata["model_devi_jobs"][iter_index].get("nbeads")
-        if nbeads is None:
-            command = f"{{ if [ ! -f dpgen.restart.10000 ]; then {model_devi_exec} -i input.lammps -v restart 0; else {model_devi_exec} -i input.lammps -v restart 1; fi }}"
-        else:
-            command = f"{{ all_exist=true; for i in $(seq -w 1 {nbeads}); do [[ ! -f dpgen.restart${{i}}.10000 ]] && {{ all_exist=false; break; }}; done; $all_exist && {{ {model_devi_exec} -p {nbeads}x1 -i input.lammps -v restart 1; }} || {{ {model_devi_exec} -p {nbeads}x1 -i input.lammps -v restart 0; }} }}"
-        command = f"/bin/bash -c {shlex.quote(command)}"
-        commands = [command]
-
         forward_files = ["conf.lmp", "input.lammps"]
         backward_files = ["model_devi.log"]
         if nbeads is None:
@@ -3175,30 +3249,7 @@ def run_md_model_devi(iter_index, jdata, mdata):
         # Default is em.tpr
         ref_filename = gromacs_settings.get("ref_filename", "em.tpr")
         deffnm = gromacs_settings.get("deffnm", "deepmd")
-        maxwarn = gromacs_settings.get("maxwarn", 1)
         traj_filename = gromacs_settings.get("traj_filename", "deepmd_traj.gro")
-        grp_name = gromacs_settings.get("group_name", "Other")
-        trj_freq = cur_job.get("trj_freq", 10)
-
-        command = "%s grompp -f %s -p %s -c %s -o %s -maxwarn %d" % (  # noqa: UP031
-            model_devi_exec,
-            mdp_filename,
-            topol_filename,
-            conf_filename,
-            deffnm,
-            maxwarn,
-        )
-        command += f"&& {model_devi_exec} mdrun -deffnm {deffnm} -cpi"
-        if ndx_filename:
-            command += f'&& echo -e "{grp_name}\\n{grp_name}\\n" | {model_devi_exec} trjconv -s {ref_filename} -f {deffnm}.trr -n {ndx_filename} -o {traj_filename} -pbc mol -ur compact -center'
-        else:
-            command += f'&& echo -e "{grp_name}\\n{grp_name}\\n" | {model_devi_exec} trjconv -s {ref_filename} -f {deffnm}.trr -o {traj_filename} -pbc mol -ur compact -center'
-        command += "&& if [ ! -d traj ]; then \n mkdir traj; fi\n"
-        command += f"python -c \"import dpdata;system = dpdata.System('{traj_filename}', fmt='gromacs/gro'); [system.to_gromacs_gro('traj/%d.gromacstrj' % (i * {trj_freq}), frame_idx=i) for i in range(system.get_nframes())]; system.to_deepmd_npy('traj_deepmd')\""
-        _rel_model_names = " ".join([str(os.path.join("..", ii)) for ii in model_names])
-        command += f"&& dp model-devi -m {_rel_model_names} -s traj_deepmd -o model_devi.out -f {trj_freq}"
-        del _rel_model_names
-        commands = [command]
 
         forward_files = [
             mdp_filename,
@@ -3224,18 +3275,78 @@ def run_md_model_devi(iter_index, jdata, mdata):
             "traj_deepmd",
         ]
     elif model_devi_engine == "amber":
-        commands = [
-            ("TASK=$(basename $(pwd)) && SYS1=${TASK:5:3} && SYS=$((10#$SYS1)) && ")
-            + model_devi_exec
-            + (
-                " -O -p ../qmmm$SYS.parm7 -c init.rst7 -i ../init$SYS.mdin -o rc.mdout -r rc.rst7 -x rc.nc -inf rc.mdinfo -ref init.rst7"
-            )
-        ]
         forward_files = ["init.rst7", "TEMPLATE.disang"]
         backward_files = ["rc.mdout", "rc.nc", "rc.rst7", "TEMPLATE.dumpave"]
         model_names.extend(["qmmm*.parm7", "init*.mdin"])
 
     cwd = os.getcwd()
+
+    model_devi_pool = mdata.get("dispatch_pools", {}).get("model_devi")
+    if model_devi_pool is not None:
+        # P7b: the stage runs on a pool of machines through the dispatcher
+        # of P3a..P6.  Every entry builds its command from its own
+        # `command` with the same builder the single-machine path uses, in
+        # a copy of the pool: mdata and the stored pool are never changed
+        # (rule 2), and the stage-wide settings are checked before
+        # anything is staged or submitted (rule 3).  There is no check_fin
+        # for model_devi, so a task counts as finished when its job
+        # succeeded and its declared backward files came back, the traj
+        # folder and wildcard names included (rule 4); the file lists, the
+        # models as forward_common_files and model_devi.log as the stage's
+        # log are exactly the single-machine path's (rule 5), so
+        # post_model_devi finds the results in the task folders (rule 6).
+        _check_model_devi_pool_stage_wide(model_devi_pool)
+        entries = []
+        for entry in model_devi_pool["entries"]:
+            entry_commands = _model_devi_commands(
+                entry["command"],
+                model_devi_engine,
+                jdata,
+                iter_index,
+                cur_job,
+                model_names,
+            )
+            if len(entry_commands) != 1:
+                raise RuntimeError(
+                    f"the model_devi pool entry '{entry['name']}' yields "
+                    f"{len(entry_commands)} commands; the pool dispatcher "
+                    "needs exactly one command per entry"
+                )
+            entries.append({**entry, "command": entry_commands[0]})
+        forward_files += [
+            os.path.basename(file)
+            for file in model_devi_pool["entries"][0].get("user_forward_files", [])
+        ]
+        backward_files += model_devi_pool["entries"][0].get("user_backward_files", [])
+        if len(run_tasks) == 0:
+            raise RuntimeError(
+                "run_tasks for model_devi should not be empty! Please check your files."
+            )
+
+        ### Submit jobs
+        check_api_version(mdata)
+
+        run_stage_on_pool(
+            "model_devi",
+            run_tasks,
+            {**model_devi_pool, "entries": entries},
+            work_path,
+            forward_common_files=model_names,
+            forward_files=forward_files,
+            backward_files=backward_files,
+            outlog="model_devi.log",
+            errlog="model_devi.log",
+        )
+        return
+
+    commands = _model_devi_commands(
+        model_devi_exec,
+        model_devi_engine,
+        jdata,
+        iter_index,
+        cur_job,
+        model_names,
+    )
 
     user_forward_files = mdata.get("model_devi" + "_user_forward_files", [])
     forward_files += [os.path.basename(file) for file in user_forward_files]
@@ -5184,28 +5295,16 @@ def _wrap_amber_diff_command(fp_command, jdata):
     )
 
 
-def _check_fp_pool_stage_wide(pool, jdata):
-    """Stop unless every entry of an fp pool agrees on the settings that
-    hold for the whole stage (P7a rule 3): the user file lists and the
-    cvasp resource.  `make_fp` placed the files with the first entry's
-    values and the pool dispatcher uses one file list for the stage, so
-    entries that differ would run with files never staged.  An absent
-    key counts as [] (a file list) or False (cvasp).  `"cvasp": true` in
-    param.json is the stage's own cvasp setting, and `run_fp` writes it
-    into the first entry's resources only (P2's flatten shares that
-    dict), so there it must not be compared: it is on for every entry,
-    and `run_fp` already added cvasp.py to the stage's forward files
-    (P7a-fix1).
+def _check_pool_stage_wide(pool, stage, stage_wide):
+    """Stop unless every entry of `pool` agrees on the settings that hold
+    for the whole stage (P7a rule 3, P7b rule 3).  `stage_wide` gives
+    (name, value_of_entry) for each such setting; the getter's default
+    covers an entry without the key.  The pool dispatcher uses one file
+    list and one stage configuration, taken from the first entry, so
+    entries that differ here would run with settings never applied or
+    files never staged.
     """
     entries = pool["entries"]
-    stage_wide = [
-        ("user_forward_files", lambda entry: entry.get("user_forward_files", [])),
-        ("user_backward_files", lambda entry: entry.get("user_backward_files", [])),
-    ]
-    if jdata.get("cvasp") is not True:
-        stage_wide.append(
-            ("cvasp", lambda entry: entry["resources"].get("cvasp", False))
-        )
     for name, value_of in stage_wide:
         values = [value_of(entry) for entry in entries]
         if any(value != values[0] for value in values[1:]):
@@ -5214,9 +5313,32 @@ def _check_fp_pool_stage_wide(pool, jdata):
                 for entry, value in zip(entries, values, strict=True)
             )
             raise ValueError(
-                "the entries of the fp pool disagree on the stage-wide "
+                f"the entries of the {stage} pool disagree on the stage-wide "
                 f"setting '{name}' ({listed})"
             )
+
+
+def _check_fp_pool_stage_wide(pool, jdata):
+    """Stop unless every entry of an fp pool agrees on the settings that
+    hold for the whole fp stage (P7a rule 3): the user file lists and the
+    cvasp resource.  `make_fp` placed the files with the first entry's
+    values, so entries that differ would run with files never staged.
+    An absent key counts as [] (a file list) or False (cvasp).
+    `"cvasp": true` in param.json is the stage's own cvasp setting, and
+    `run_fp` writes it into the first entry's resources only (P2's
+    flatten shares that dict), so there it must not be compared: it is
+    on for every entry, and `run_fp` already added cvasp.py to the
+    stage's forward files (P7a-fix1).
+    """
+    stage_wide = [
+        ("user_forward_files", lambda entry: entry.get("user_forward_files", [])),
+        ("user_backward_files", lambda entry: entry.get("user_backward_files", [])),
+    ]
+    if jdata.get("cvasp") is not True:
+        stage_wide.append(
+            ("cvasp", lambda entry: entry["resources"].get("cvasp", False))
+        )
+    _check_pool_stage_wide(pool, "fp", stage_wide)
 
 
 def _fp_task_check(check_fin, stage_dir):
