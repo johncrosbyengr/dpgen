@@ -491,7 +491,7 @@ class _PoolDispatcher:
         for name in self.backward_files:
             if any(wildcard in name for wildcard in "*?["):
                 matches = glob.glob(
-                    os.path.join(glob.escape(task_dir), name), include_hidden=True
+                    os.path.join(glob.escape(task_dir), name), recursive=True
                 )
                 if not matches:
                     return False

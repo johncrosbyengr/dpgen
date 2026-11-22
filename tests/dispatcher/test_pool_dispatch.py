@@ -601,6 +601,19 @@ class PoolDispatchTest(unittest.TestCase):
         self.assertEqual(stats["md"]["tasks"], 1)
         self.assertTrue((self.stage / tasks[0] / "0.lammpstrj").is_file())
 
+    def test_backward_recursive_pattern_counts_as_result(self):
+        """A `**` name matches as dpdispatcher's glob matches it: here it
+        finds a trajectory in a subdirectory (Python 3.10's glob, the
+        recursive flag, nothing newer).
+        """
+        tasks = self.make_tasks(1)
+        entries = [self.entry("md", "mkdir -p traj/sub; touch traj/sub/0.lammpstrj;")]
+        stats = self.dispatch(tasks, entries, backward_files=["traj/**/*.lammpstrj"])
+        self.assertEqual(stats["md"]["tasks"], 1)
+        self.assertTrue(
+            (self.stage / tasks[0] / "traj" / "sub" / "0.lammpstrj").is_file()
+        )
+
     def test_backward_pattern_without_match_returns_task(self):
         """A pattern matching nothing means no results; the task returns."""
         tasks = self.make_tasks(1)
