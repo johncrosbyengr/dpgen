@@ -9,7 +9,7 @@ plus the stage-level file lists DP-GEN builds today, so a batch is fully
 reproducible from its record: same tasks, same entry, same machine,
 resources and command.  `_PoolDispatcher._build_submission` is the one
 place a submission is built; a rebuilt batch yields the identical
-submission, which is what the restart record of P3b will rely on.
+submission, which is what the restart of P3b relies on.
 
 The loop is single-threaded: all submissions of the stage are background
 dpdispatcher work, and the dispatcher polls them in turn every
@@ -22,15 +22,24 @@ local root of every submission is the stage folder, and dpdispatcher's
 staging, scripts and status checks all run through that and the remote
 roots.
 
-Later packets build on this without changing it: P3b persists and replays
-the batch records, P4 replaces the minimal failure rule (a failed batch
-returns its unfinished tasks; after `max_attempts` failed tries of the
-same task the stage stops), P5 routes tasks to chosen entries, and P7a/P7b
-connect the dispatcher to the fp and model_devi steps.  `disable_after` is
-carried through the pool but unused until P4.
+A stage can run for days, so the dispatcher also keeps a dispatch record,
+`dispatch_record.json` in the stage folder: which tasks are finished,
+which batch is in flight on which entry (its tasks, submission hash and
+scheduler job IDs), and the failed attempts per task.  It is rewritten
+atomically after every change, so an interruption at any moment leaves a
+readable file.  Running the stage again replays it: finished tasks are
+not run again, an interrupted batch is rebuilt on its entry and picked
+up through dpdispatcher's own recovery, and a batch that cannot be
+rebuilt is dropped with a warning naming its remote folder and job IDs
+(P3b).  P4 replaces the minimal failure rule (a failed batch returns its
+unfinished tasks; after `max_attempts` failed tries of the same task the
+stage stops), P5 routes tasks to chosen entries, and P7a/P7b connect the
+dispatcher to the fp and model_devi steps.  `disable_after` is carried
+through the pool but unused until P4.
 """
 
 import glob
+import json
 import os
 import time
 from collections import deque
@@ -48,6 +57,10 @@ from dpgen import dlog
 # dpdispatcher submission, so a retried batch cannot be mistaken for the
 # remote directory of its own failed attempt.
 BATCH_ENV = "DPGEN_POOL_BATCH"
+
+# The stage's restart record (P3b): which tasks are finished, which batch
+# is in flight where, and the failed attempts per task.
+RECORD_NAME = "dispatch_record.json"
 
 
 def run_stage_on_pool(
@@ -100,14 +113,19 @@ def run_stage_on_pool(
     dict
         Per entry name: {"tasks": tasks finished on it, "batches": batches
         it ran, "failures": batches that came back with unfinished tasks}.
+        On a restart, tasks finished before the interruption are not run
+        again; they are only listed by the run that ran them.
 
     Raises
     ------
     ValueError
-        On a malformed pool or task list.
+        On a malformed pool or task list, or when the stage folder's tasks
+        differ from the dispatch record of an earlier run (P3b) - the
+        message names the added and removed tasks.
     RuntimeError
         When a task has failed in `max_attempts` batches; the message
-        names the tasks that cannot finish.
+        names the tasks that cannot finish.  A dispatch record that
+        cannot be read or understood raises this too.
     """
     return _PoolDispatcher(
         stage,
@@ -263,7 +281,15 @@ class _PoolDispatcher:
     # ------------------------------------------------------------------ run
 
     def run(self, tasks) -> dict:
-        """Hand the tasks out over the pool until all are finished."""
+        """Hand the tasks out over the pool until all are finished.
+
+        When the stage folder holds a dispatch record of an earlier run,
+        the stage restarts from it (P3b): finished tasks are not run
+        again, a batch that was in flight is rebuilt on its entry and its
+        already-submitted jobs are picked up, and a batch that cannot be
+        rebuilt counts as one failed attempt and returns to the queue.
+        Without a record the stage starts from scratch, as in P3a.
+        """
         tasks = [os.fspath(t) if not isinstance(t, str) else t for t in tasks]
         for task in tasks:
             if not task or not isinstance(task, str):
@@ -275,6 +301,8 @@ class _PoolDispatcher:
             entry.name: {"tasks": 0, "batches": 0, "failures": 0}
             for entry in self.entries
         }
+        self._record = self._load_record(tasks)
+
         if not tasks:
             self._log_summary(stats)
             return stats
@@ -285,11 +313,9 @@ class _PoolDispatcher:
             machine_dict["local_root"] = self.stage_dir
             entry.machine = Machine.load_from_dict(machine_dict)
 
-        queue = deque(tasks)
-        attempts = dict.fromkeys(tasks, 0)
-        inflight = []
-        busy = set()
-        next_batch_id = 0
+        queue, inflight, busy = self._reopen_batches(stats)
+        attempts = self._record["attempts"]
+        next_batch_id = self._record["next_batch"]
 
         while queue or inflight:
             for entry in self.entries:
@@ -306,6 +332,7 @@ class _PoolDispatcher:
                     tasks=batch_tasks,
                 )
                 next_batch_id += 1
+                self._record["next_batch"] = next_batch_id
                 self._start_batch(batch, stats)
                 inflight.append(batch)
                 busy.add(entry.index)
@@ -321,6 +348,216 @@ class _PoolDispatcher:
 
         self._log_summary(stats)
         return stats
+
+    # ------------------------------------------------------- restart record
+
+    def _load_record(self, tasks) -> dict:
+        """The stage's dispatch record, or a fresh one when there is none.
+
+        A record whose task list differs from the folder's stops the
+        stage: guessing which of the two lists is the real one could
+        redo or skip finished work (P3b rule 3).
+        """
+        path = os.path.join(self.stage_dir, RECORD_NAME)
+        if not os.path.exists(path):
+            return {
+                "version": 1,
+                "tasks": list(tasks),
+                "finished": set(),
+                "attempts": dict.fromkeys(tasks, 0),
+                "next_batch": 0,
+                "in_flight": [],
+            }
+        try:
+            with open(path) as fp:
+                data = json.load(fp)
+        except (OSError, ValueError) as e:  # json raises ValueError
+            raise RuntimeError(
+                f"{self.stage}: could not read the dispatch record {path}: {e}"
+            ) from e
+        if data.get("version", 1) != 1:
+            raise RuntimeError(
+                f"{self.stage}: dispatch record {path} has version "
+                f"{data.get('version')!r}; this dispatcher writes version 1"
+            )
+        recorded = [str(task) for task in data.get("tasks", [])]
+        if set(recorded) != set(tasks):
+            added = sorted(set(tasks) - set(recorded))
+            gone = sorted(set(recorded) - set(tasks))
+            raise ValueError(
+                f"{self.stage}: the stage folder's tasks differ from its dispatch "
+                f"record ({RECORD_NAME}): new since the record: "
+                f"{', '.join(added) if added else 'none'}; gone since the record: "
+                f"{', '.join(gone) if gone else 'none'}. Tasks only change when the "
+                "stage's make step is rerun; delete the record to start the stage "
+                "from scratch."
+            )
+        in_flight = [
+            {
+                "batch": int(rec["batch"]),
+                "entry": str(rec["entry"]),
+                "tasks": [str(task) for task in rec["tasks"]],
+                "hash": str(rec["hash"]),
+                "job_ids": [str(job_id) for job_id in rec.get("job_ids", [])],
+            }
+            for rec in data.get("in_flight", [])
+        ]
+        known = set(tasks)
+        numbers = [rec["batch"] + 1 for rec in in_flight]
+        numbers.append(int(data.get("next_batch", 0)))
+        record_attempts = data.get("attempts", {})
+        return {
+            "version": 1,
+            "tasks": list(tasks),
+            "finished": {task for task in data.get("finished", []) if task in known},
+            "attempts": {task: int(record_attempts.get(task, 0)) for task in tasks},
+            # numbering never reuses a batch: continue after the highest
+            # number the record mentions (P3b rule 6)
+            "next_batch": max(numbers),
+            "in_flight": in_flight,
+        }
+
+    def _write_record(self) -> None:
+        """Rewrite the dispatch record atomically: tmp file plus rename,
+        so an interruption leaves the old or the new file, never half
+        of one (P3b rule 1).
+        """
+        data = {
+            "version": 1,
+            "stage": self.stage,
+            "tasks": list(self._record["tasks"]),
+            "finished": sorted(self._record["finished"]),
+            "attempts": {
+                task: tries
+                for task, tries in sorted(self._record["attempts"].items())
+                if tries
+            },
+            "next_batch": self._record["next_batch"],
+            "in_flight": sorted(
+                self._record["in_flight"], key=lambda rec: rec["batch"]
+            ),
+        }
+        path = os.path.join(self.stage_dir, RECORD_NAME)
+        tmp_path = path + ".tmp"
+        with open(tmp_path, "w") as fp:
+            json.dump(data, fp, indent=1, sort_keys=True)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_path, path)
+
+    def _reopen_batches(self, stats) -> tuple:
+        """Where the loop starts after a restart: reattach every batch the
+        record found in flight, drop what cannot be rebuilt, and build the
+        queue around both.
+        """
+        inflight, busy = [], set()
+        lost = []
+        for rec in list(self._record["in_flight"]):
+            entry = self._entry_by_name(rec["entry"])
+            if entry is None:
+                self._lose_batch(rec, "the entry is no longer in the pool")
+                lost.extend(rec["tasks"])
+                continue
+            batch = _Batch(
+                stage=self.stage,
+                batch_id=rec["batch"],
+                entry_index=entry.index,
+                tasks=tuple(rec["tasks"]),
+            )
+            batch.submission = self._build_submission(batch)
+            if batch.submission.submission_hash != rec["hash"]:
+                self._lose_batch(rec, "the entry's configuration has changed")
+                lost.extend(rec["tasks"])
+                continue
+            self._reattach_batch(batch, rec, stats)
+            inflight.append(batch)
+            busy.add(entry.index)
+        running = {task for rec in self._record["in_flight"] for task in rec["tasks"]}
+        lost_set = set(lost)
+        queue = deque(lost)  # retried tasks at the head, as after a failure
+        queue.extend(
+            task
+            for task in self._record["tasks"]
+            if task not in self._record["finished"]
+            and task not in running
+            and task not in lost_set
+        )
+        return queue, inflight, busy
+
+    def _reattach_batch(self, batch: _Batch, rec: dict, stats: dict) -> None:
+        """Pick a recorded batch back up; the caller verified its hash, so
+        this is the same submission.  Recovery is run_submission's: read
+        the <hash>.json P3a-fix1 keeps in the batch's remote folder and
+        take over the jobs it lists - nothing is submitted anew.
+        """
+        entry = self.entries[batch.entry_index]
+        batch.started = time.time()
+        stats[entry.name]["batches"] += 1
+        dlog.info(
+            f"{self.stage}: entry '{entry.name}' batch {batch.label} restarts: "
+            f"reattaching to {len(batch.tasks)} tasks"
+        )
+        self._bind(batch)
+        batch.submission.try_recover_from_json()
+        batch.submission.update_submission_state()
+        if not batch.submission.check_all_finished():
+            batch.submission.upload_jobs()
+            # an earlier run may have died before submitting this batch;
+            # the handler then submits it now, as any fresh batch
+            batch.submission.handle_unexpected_submission_state(
+                continue_on_failure=True
+            )
+        batch.submission.submission_to_json()
+        self._inflight_rec(batch)["job_ids"] = self._job_ids(batch.submission)
+        self._write_record()
+
+    def _lose_batch(self, rec: dict, reason: str) -> None:
+        """Rebuild failed: the batch's jobs stay untouched on that machine
+        - the warning names everything needed to cancel them - and its
+        tasks count as one failed attempt and go back to the queue
+        (P3b rule 7).
+        """
+        label = f"b{rec['batch']:04d}"
+        job_ids = ", ".join(rec["job_ids"]) or "none recorded"
+        dlog.warning(
+            f"{self.stage}: batch {label} on entry '{rec['entry']}' is dropped: "
+            f"{reason}. Its jobs are not touched - remote folder {rec['hash']}, "
+            f"job IDs: {job_ids}; cancel them if they are still queued. Its "
+            f"{len(rec['tasks'])} tasks are handed out again, counted as one "
+            "failed attempt."
+        )
+        self._record["in_flight"].remove(rec)
+        gave_up = []
+        for task in rec["tasks"]:
+            self._record["attempts"][task] += 1
+            if self._record["attempts"][task] >= self.max_attempts:
+                gave_up.append(task)
+        self._write_record()
+        if gave_up:
+            raise RuntimeError(
+                f"{self.stage}: task(s) {', '.join(sorted(gave_up))} did not finish "
+                f"in {self.max_attempts} batches"
+            )
+
+    def _entry_by_name(self, name):
+        for entry in self.entries:
+            if entry.name == name:
+                return entry
+        return None
+
+    def _inflight_rec(self, batch: _Batch) -> dict:
+        for rec in self._record["in_flight"]:
+            if rec["batch"] == batch.batch_id:
+                return rec
+        raise KeyError(f"{self.stage}: batch {batch.label} is not in the record")
+
+    @staticmethod
+    def _job_ids(submission) -> list:
+        return [
+            str(job.job_id)
+            for job in submission.belonging_jobs
+            if job.job_id not in ("", None)
+        ]
 
     # ------------------------------------------------------------- one batch
 
@@ -369,6 +606,18 @@ class _PoolDispatcher:
         batch.started = time.time()
         batch.submission = self._build_submission(batch)
         stats[entry.name]["batches"] += 1
+        # from here the record knows the batch, with its hash: a restart
+        # finds and reattaches it, or warns about the jobs it left behind
+        self._record["in_flight"].append(
+            {
+                "batch": batch.batch_id,
+                "entry": entry.name,
+                "tasks": list(batch.tasks),
+                "hash": batch.submission.submission_hash,
+                "job_ids": [],
+            }
+        )
+        self._write_record()
         dlog.info(
             f"{self.stage}: entry '{entry.name}' batch {batch.label} starts: "
             f"{len(batch.tasks)} tasks"
@@ -385,6 +634,10 @@ class _PoolDispatcher:
         # dpdispatcher's recovery record: the jobs' scheduler IDs in the
         # batch's remote folder, so P3b can reconnect after a restart
         batch.submission.submission_to_json()
+        # and here, now that the jobs have IDs (a restart that cannot
+        # reattach names them in its warning)
+        self._inflight_rec(batch)["job_ids"] = self._job_ids(batch.submission)
+        self._write_record()
 
     def _poll_batch(self, batch: _Batch) -> bool:
         """Update one batch's state; return True when it needs no more polls."""
@@ -432,6 +685,17 @@ class _PoolDispatcher:
             else:
                 unfinished.append(task)
         stats[entry.name]["tasks"] += len(finished)
+        # the batch's outcome goes to the record before the remote folder
+        # is removed: a crash between the two leaves at most an unused
+        # folder, never finished work that is forgotten and run again
+        self._record["finished"].update(finished)
+        self._record["in_flight"].remove(self._inflight_rec(batch))
+        gave_up = []
+        for task in unfinished:
+            attempts[task] += 1  # same dict as self._record["attempts"]
+            if attempts[task] >= self.max_attempts:
+                gave_up.append(task)
+        self._write_record()
         # the batch's remote folder is removed whether it succeeded or
         # failed, and before the entry starts its next batch: an SSH
         # context's bind_submission would otherwise rename the folder of
@@ -453,11 +717,6 @@ class _PoolDispatcher:
             f"in {duration:.1f}s: {len(finished)}/{len(batch.tasks)} tasks finished, "
             f"{len(unfinished)} returned to the queue"
         )
-        gave_up = []
-        for task in unfinished:
-            attempts[task] += 1
-            if attempts[task] >= self.max_attempts:
-                gave_up.append(task)
         if gave_up:
             raise RuntimeError(
                 f"{self.stage}: task(s) {', '.join(sorted(gave_up))} did not finish "
