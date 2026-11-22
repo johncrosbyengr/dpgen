@@ -923,20 +923,27 @@ class _PoolDispatcher:
             f"{self.stage}: entry '{entry.name}' batch {batch.label} starts: "
             f"{len(batch.tasks)} tasks"
         )
+        # the submission's own constructor binds the entry's context, which
+        # does remote I/O on an SSH machine, so the build is guarded too
+        # (rule 1); the record bookkeeping between the two guards is the
+        # dispatcher's own code and stops the stage if it fails
         try:
             batch.submission = self._build_submission(batch)
-            # from here the record knows the batch, with its hash: a restart
-            # finds and reattaches it, or warns about the jobs it left behind
-            self._record["in_flight"].append(
-                {
-                    "batch": batch.batch_id,
-                    "entry": entry.name,
-                    "tasks": list(batch.tasks),
-                    "hash": batch.submission.submission_hash,
-                    "job_ids": [],
-                }
-            )
-            self._write_record()
+        except Exception as e:
+            return self._batch_start_failed(batch, e)
+        # from here the record knows the batch, with its hash: a restart
+        # finds and reattaches it, or warns about the jobs it left behind
+        self._record["in_flight"].append(
+            {
+                "batch": batch.batch_id,
+                "entry": entry.name,
+                "tasks": list(batch.tasks),
+                "hash": batch.submission.submission_hash,
+                "job_ids": [],
+            }
+        )
+        self._write_record()
+        try:
             # the one bind of this batch: the entry keeps at most one batch
             # in flight, so the binding stays correct through the batch's
             # polls, and SSHContext.bind_submission does remote I/O
@@ -973,10 +980,17 @@ class _PoolDispatcher:
             self._entry_trouble(entry, batch, error)  # held: rules 4 and 11
             return True
         self._entry_trouble(entry, batch, error)
-        self._record["in_flight"].remove(self._inflight_rec(batch))
-        self._write_record()
         if batch.submission is not None:
+            # the record knows the batch (it was built): take it back out
+            self._record["in_flight"].remove(self._inflight_rec(batch))
+            self._write_record()
+            # what it staged of a remote folder is cleaned on reconnect
             self._pending_clean[entry.name] = batch.submission
+        else:
+            # the constructor died at or before its bind, before the record
+            # saw the batch; the folder an SSH bind may have created is
+            # cleaned from the rebuilt batch when the entry reconnects
+            self._pending_clean[entry.name] = batch
         gave_up = []
         for task in batch.tasks:
             self._avoided.setdefault(task, set()).add(entry.index)
@@ -1167,11 +1181,21 @@ class _PoolDispatcher:
         self._entry_ok(entry)
         return True
 
-    def _clean_left_folder(self, entry, submission) -> bool:
+    def _clean_left_folder(self, entry, pending) -> bool:
         """Remove, with the rebuilt machine, a remote folder an earlier
         clean could not remove (P4b rules 5 and 6); the same hash check
         as a continuation: a different hash would clean the wrong folder.
+        A pending _Batch is a start whose submission constructor died
+        before finishing; it is rebuilt (on this entry's live machine)
+        just to name and remove the folder the bind may have made.
         """
+        if isinstance(pending, _Batch):
+            try:
+                pending = self._build_submission(pending)
+            except Exception as e:
+                self._entry_trouble(entry, None, e)
+                return False
+        submission = pending
         folder = submission.submission_hash
         try:
             submission.bind_machine(entry.machine)
@@ -1186,6 +1210,15 @@ class _PoolDispatcher:
             return False
         self._entry_ok(entry)
         return True
+
+    @staticmethod
+    def _left_folder(pending) -> str:
+        """What a warning calls a folder left behind: its hash, or the
+        batch label when the submission was never built.
+        """
+        if isinstance(pending, _Batch):
+            return f"of batch {pending.label}"
+        return pending.submission_hash
 
     def _give_up_entry(self, entry, inflight, busy, seconds) -> None:
         """Rule 8: an entry in trouble longer than unreachable_timeout is
@@ -1218,7 +1251,7 @@ class _PoolDispatcher:
         if left is not None:
             dlog.warning(
                 f"{self.stage}: entry '{name}' left its remote folder "
-                f"{left.submission_hash} behind; remove it by hand"
+                f"{self._left_folder(left)} behind; remove it by hand"
             )
 
     def _judge_entry(self, entry, last_error: str) -> None:
@@ -1244,7 +1277,7 @@ class _PoolDispatcher:
             extra = ""
             if left is not None:
                 extra = (
-                    f"; its remote folder {left.submission_hash} is left "
+                    f"; its remote folder {self._left_folder(left)} is left "
                     "behind, remove it by hand"
                 )
             dlog.warning(f"{self.stage}: entry '{entry.name}' is {phrase}{extra}")

@@ -116,7 +116,10 @@ class PoolConnectionTest(unittest.TestCase):
 
         def make(method_name):
             def call(self, *args, **kwargs):
-                root = str(self.machine.context.temp_remote_root)
+                # during __init__ the submission has no machine yet; the
+                # constructor's machine kwarg identifies the entry
+                machine = kwargs.get("machine") or self.machine
+                root = str(machine.context.temp_remote_root)
                 for entry, methods in plans.items():
                     if f"remote_{entry}" not in root:
                         continue
@@ -137,6 +140,7 @@ class PoolConnectionTest(unittest.TestCase):
             return call
 
         for method_name in (
+            "__init__",
             "update_submission_state",
             "upload_jobs",
             "handle_unexpected_submission_state",
@@ -385,6 +389,33 @@ class PoolConnectionTest(unittest.TestCase):
         self.assertEqual(len(list((self.root / "remote_sound").iterdir())), 0)
 
     # ------------------------------------------- error mid-submission
+
+    def test_submission_build_failure_releases_and_cleans_later(self):
+        """The guarded start covers the Submission constructor's own
+        bind (remote I/O on an SSH machine); such a batch never entered
+        the record, releases under rule 5, and the folder the bind may
+        have made is cleaned from the rebuilt batch on reconnect.
+        """
+        tasks = self.make_tasks(3)
+        entries = [
+            self.entry("crash", self.command("crash", sleep=0.02)),
+            self.entry("sound", self.command("sound", sleep=0.02)),
+        ]
+        faults = {"crash": {"__init__": 1}}  # constructor dies at the bind
+        stats, logs = self.captured_warnings(
+            self.dispatch, tasks, entries, faults=faults
+        )
+        self.assert_all_finished(tasks)
+        self.assertIn("hit RuntimeError", "\n".join(logs.output))
+        self.assertEqual(stats["crash"]["batches"], 2)  # released, then worked
+        self.assertEqual(stats["crash"]["failures"], 0)
+        self.assertEqual(self.run_count("crash", "task.000"), 0)  # never ran
+        attempts = self.read_record()["attempts"]
+        self.assertEqual(attempts["task.000"], 1)  # one attempt, elsewhere
+        self.assertEqual(attempts.get("task.001", 0), 0)
+        # the deferred clean ran on the reconnect (no folder locally was
+        # made, and crash's remote root is empty after the run)
+        self.assertEqual(len(list((self.root / "remote_crash").iterdir())), 0)
 
     def test_partial_submission_completes_after_reconnect(self):
         tasks = self.make_tasks(3)
