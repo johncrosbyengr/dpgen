@@ -64,7 +64,7 @@ class PoolConnectionTest(unittest.TestCase):
             tasks.append(name)
         return tasks
 
-    def command(self, entry, sleep=0.0):
+    def command(self, entry, sleep=0.0, result=RESULT):
         """Counts its runs per task under runs_<entry>/, then waits and
         writes the result - like the P4a commands, but never failing.
         """
@@ -75,7 +75,7 @@ class PoolConnectionTest(unittest.TestCase):
         ]
         if sleep:
             parts.append(f"sleep {sleep};")
-        parts.append("touch result.out;")
+        parts.append(f"touch {result};")
         return " ".join(parts)
 
     def run_count(self, entry, task):
@@ -165,6 +165,7 @@ class PoolConnectionTest(unittest.TestCase):
         faults=None,
         machine_class=None,
         check_interval=INTERVAL,
+        backward_files=None,
         **kwargs,
     ):
         pool = {
@@ -189,7 +190,7 @@ class PoolConnectionTest(unittest.TestCase):
                 self.stage,
                 forward_common_files=[],
                 forward_files=["in.txt"],
-                backward_files=[RESULT],
+                backward_files=[RESULT] if backward_files is None else backward_files,
                 outlog=kwargs.pop("outlog", None),
                 errlog=kwargs.pop("errlog", None),
                 **kwargs,
@@ -481,14 +482,48 @@ class PoolConnectionTest(unittest.TestCase):
         )
         self.assert_all_finished(tasks)
         self.assertEqual(stats["slow_dl"]["batches"], 1)  # held, never restarted
-        self.assertEqual(self.run_count("slow_dl", "task.000"), 1)  # no rerun
+        self.assertEqual(stats["slow_dl"]["tasks"], 1)
+        self.assertEqual(stats["ok"]["tasks"], 1)
+        # each task ran exactly once, and the outage never sent its work
+        # to the other entry (a DFT rerun of a finished task)
+        self.assertEqual(self.run_count("slow_dl", "task.000"), 1)
+        self.assertEqual(self.run_count("ok", "task.000"), 0)
+        self.assertEqual(self.run_count("ok", "task.001"), 1)
+        self.assertEqual(self.run_count("slow_dl", "task.001"), 0)
         self.assertEqual(self.read_record()["attempts"], {})  # no attempt counted
         # the failure streak is untouched: two holds are not two failures
         self.assertEqual(stats["slow_dl"]["failures"], 0)
         joined = "\n".join(logs.output)
-        self.assertGreaterEqual(joined.count("hit EOFError"), 2)
+        # both failures paused the entry with the batch still in flight
+        self.assertEqual(joined.count("hit EOFError"), 2)
+        self.assertEqual(joined.count("its batch stays in flight"), 2)
         self.assertNotIn("is dropped", joined)
         self.assertNotIn("could not download results", joined)
+
+    def test_missing_results_are_judged_at_once(self):
+        # P4b-fix2 rule 2: FileNotFoundError is the one exception dpdispatcher
+        # never retries - a backward pattern matching nothing is its report
+        # that the results are missing.  The tasks are judged where they
+        # stand: no pause, no trouble, no reconnect for the entry.
+        tasks = self.make_tasks(1)
+        entries = [
+            self.entry("ghost", self.command("ghost", result="unrelated.txt")),
+            self.entry("ok", self.command("ok", result="run.trj", sleep=0.02)),
+        ]
+        stats, logs = self.captured_warnings(
+            self.dispatch, tasks, entries, backward_files=["*.trj"]
+        )
+        self.assertTrue((self.stage / "task.000" / "run.trj").is_file())
+        joined = "\n".join(logs.output)
+        # named as missing results once, and the entry was not paused: the
+        # task went straight back to the queue, where the other entry took it
+        self.assertEqual(joined.count("could not download results"), 1)
+        self.assertNotIn("pausing", joined)
+        self.assertEqual(self.run_count("ghost", "task.000"), 1)
+        self.assertEqual(self.run_count("ok", "task.000"), 1)
+        self.assertEqual(self.read_record()["attempts"], {"task.000": 1})
+        self.assertEqual(stats["ghost"]["failures"], 1)
+        self.assertEqual(stats["ok"]["tasks"], 1)
 
     # ------------------------------------------------------- clean fails
 
