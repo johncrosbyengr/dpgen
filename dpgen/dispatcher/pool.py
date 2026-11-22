@@ -191,10 +191,9 @@ class _Batch:
     tasks: tuple
     submission: Any = field(default=None, repr=False)
     started: float = 0.0
-    # set once a finish step has already cost this batch a reconnect
-    # attempt (P4b): the second failure of a download is a missing
-    # results report, not connection trouble
-    download_trouble: bool = False
+    # set once try_download_error_info has already cost this batch a
+    # reconnect attempt (P4b); its second failure is tolerated: only the
+    # stderr excerpt is lost, not results
     error_info_trouble: bool = False
 
     @property
@@ -1042,25 +1041,28 @@ class _PoolDispatcher:
         submission = batch.submission
         duration = time.time() - batch.started
         # results of the jobs that succeeded, partial downloads included;
-        # tasks of failed jobs are reported unfinished by the check below
+        # tasks of failed jobs are reported unfinished by the check below.
+        # the plain download call, not dpdispatcher's retrying wrapper: the
+        # wrapper catches every exception but FileNotFoundError itself and
+        # sleeps inside its own loop for up to 24 hours, which would block
+        # this single-threaded dispatcher and every other entry with it
+        # (P4b-fix2 rule 1)
         try:
-            submission.try_download_result()
+            submission.download_jobs()
+        except FileNotFoundError as e:
+            # nothing was found where the results should be: the
+            # missing-results report of P3a-fix1, not trouble - the file
+            # check below judges the tasks at once
+            dlog.warning(
+                f"{self.stage}: entry '{entry.name}' batch {batch.label}: "
+                f"could not download results: {e}"
+            )
         except Exception as e:
-            if batch.download_trouble:
-                # this download already failed once and survived a full
-                # reconnect cycle: it is the missing-results report of
-                # P3a-fix1 (an unmatched backward pattern raises here),
-                # not trouble - the file check below judges the tasks
-                dlog.warning(
-                    f"{self.stage}: entry '{entry.name}' batch {batch.label}: "
-                    f"could not download results: {e}"
-                )
-            else:
-                # a failing download is trouble (P4b): the batch waits
-                # for the entry's reconnect and downloads then
-                batch.download_trouble = True
-                self._entry_trouble(entry, batch, e)
-                return False
+            # a failing download is trouble every time (P4b-fix2 rule 3):
+            # the batch waits for the entry's reconnect and downloads then,
+            # nothing judged or recorded meanwhile
+            self._entry_trouble(entry, batch, e)
+            return False
         # the unfinished jobs' stderr excerpts (dpdispatcher's
         # <job_hash>_last_err_file) into the stage folder, before the
         # remote folder goes away; no-op when every job succeeded

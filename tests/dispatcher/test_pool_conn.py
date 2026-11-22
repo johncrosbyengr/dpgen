@@ -147,7 +147,7 @@ class PoolConnectionTest(unittest.TestCase):
             "submission_to_json",
             "try_recover_from_json",
             "check_all_finished",
-            "try_download_result",
+            "download_jobs",
             "try_download_error_info",
             "clean_jobs",
         ):
@@ -452,13 +452,43 @@ class PoolConnectionTest(unittest.TestCase):
             self.entry("slow_dl", self.command("slow_dl", sleep=0.1)),
             self.entry("ok", self.command("ok", sleep=0.02)),
         ]
-        faults = {"slow_dl": {"try_download_result": 1}}  # raises once
+        faults = {"slow_dl": {"download_jobs": 1}}  # raises once
         stats = self.dispatch(tasks, entries, faults=faults)
         self.assert_all_finished(tasks)
         self.assertEqual(stats["slow_dl"]["batches"], 1)
         self.assertEqual(stats["slow_dl"]["tasks"], 1)
         self.assertEqual(self.run_count("slow_dl", "task.000"), 1)  # no rerun
         self.assertEqual(self.read_record()["attempts"], {})  # nothing failed
+
+    def test_download_failure_twice_still_holds_the_batch(self):
+        # P4b-fix2 rule 3: a failing download is trouble every time, not
+        # once per batch - the second failure must hold the batch again,
+        # not judge its results missing
+        tasks = self.make_tasks(2)
+        entries = [
+            self.entry("slow_dl", self.command("slow_dl", sleep=0.1)),
+            self.entry("ok", self.command("ok", sleep=0.02)),
+        ]
+
+        def twice_offline(submission, call_n):
+            if call_n <= 2:
+                # paramiko's own report of a transport that died mid-call
+                raise EOFError("Connection closed by server.")
+
+        faults = {"slow_dl": {"download_jobs": twice_offline}}
+        stats, logs = self.captured_warnings(
+            self.dispatch, tasks, entries, faults=faults
+        )
+        self.assert_all_finished(tasks)
+        self.assertEqual(stats["slow_dl"]["batches"], 1)  # held, never restarted
+        self.assertEqual(self.run_count("slow_dl", "task.000"), 1)  # no rerun
+        self.assertEqual(self.read_record()["attempts"], {})  # no attempt counted
+        # the failure streak is untouched: two holds are not two failures
+        self.assertEqual(stats["slow_dl"]["failures"], 0)
+        joined = "\n".join(logs.output)
+        self.assertGreaterEqual(joined.count("hit EOFError"), 2)
+        self.assertNotIn("is dropped", joined)
+        self.assertNotIn("could not download results", joined)
 
     # ------------------------------------------------------- clean fails
 
