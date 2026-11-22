@@ -40,9 +40,15 @@ all failed gets no more work for the rest of the run, with a warning
 naming its last error.  The stage stops only when a task exhausts
 `max_attempts` or every entry is dropped while tasks remain, and the
 error then names the tasks, the entries they were tried on and the
-dropped entries' last errors.  P4b adds connection-error handling, P5
-routes tasks to chosen entries, and P7a/P7b connect the dispatcher to
-the fp and model_devi steps.
+dropped entries' last errors.  P4b makes connection trouble local to
+its entry too: every dpdispatcher call of an entry is guarded, an
+entry that hits an exception pauses with a doubling delay and
+reconnects to the same machine dict, a batch whose jobs reached the
+scheduler keeps its remote folder and job IDs and is picked up where
+it stopped, a batch none of whose jobs arrived fails like a failed
+batch, and an entry unreachable for longer than `unreachable_timeout`
+is dropped as in P4a.  P5 routes tasks to chosen entries, and P7a/P7b
+connect the dispatcher to the fp and model_devi steps.
 """
 
 import glob
@@ -69,6 +75,14 @@ BATCH_ENV = "DPGEN_POOL_BATCH"
 # is in flight where, and the failed attempts per task.
 RECORD_NAME = "dispatch_record.json"
 
+# The longest pause between two connection attempts of a troubled entry
+# (P4b rule 2); the first pause is the stage's check_interval.
+MAX_PAUSE = 1800.0
+
+# How long an entry may stay unreachable before the stage gives up on
+# it (P4b rule 8), unless the stage's dispatch options say otherwise.
+DEFAULT_UNREACHABLE_TIMEOUT = 7200
+
 
 def run_stage_on_pool(
     stage: str,
@@ -93,9 +107,9 @@ def run_stage_on_pool(
         dispatcher hands them out.
     pool : dict
         The checked pool from P2: {"entries": [...], "max_attempts",
-        "disable_after", "check_interval"}; each entry has "name",
-        "max_jobs", "accept", the resolved "group_size", and the entry's
-        "command", "machine" and "resources" as given.
+        "disable_after", "check_interval", "unreachable_timeout"}; each
+        entry has "name", "max_jobs", "accept", the resolved "group_size",
+        and the entry's "command", "machine" and "resources" as given.
     stage_dir : str or os.PathLike
         The stage folder; it roots the task paths and becomes the absolute
         local root of every submission, never the process cwd.
@@ -177,6 +191,11 @@ class _Batch:
     tasks: tuple
     submission: Any = field(default=None, repr=False)
     started: float = 0.0
+    # set once a finish step has already cost this batch a reconnect
+    # attempt (P4b): the second failure of a download is a missing
+    # results report, not connection trouble
+    download_trouble: bool = False
+    error_info_trouble: bool = False
 
     @property
     def label(self) -> str:
@@ -228,6 +247,11 @@ class _PoolDispatcher:
         self.disable_after = self._positive_option(
             pool.get("disable_after", 2), "disable_after"
         )
+        # give up on an entry that has been unreachable this long (P4b)
+        self.unreachable_timeout = self._positive_option(
+            pool.get("unreachable_timeout", DEFAULT_UNREACHABLE_TIMEOUT),
+            "unreachable_timeout",
+        )
         # P4a's view of the pool, within one run only: a rerun starts
         # every entry active again (rule 5), so none of this is recorded
         self._active = {entry.name: True for entry in self.entries}
@@ -235,6 +259,19 @@ class _PoolDispatcher:
         self._dropped = {}  # entry name -> last error, dropped this run
         self._avoided = {}  # task -> indices of entries that failed it
         self._tried = {}  # task -> entry names it ran on, in order
+        # P4b's view of the pool, also within one run only: when each
+        # paused entry retries, how long it pauses next, since when it
+        # is unreachable, its last connection error, the recorded
+        # batches waiting for its first machine and the folders it left
+        # for its reconnect to clean
+        self._retry_at = {entry.name: None for entry in self.entries}
+        self._pause = {entry.name: float(self.check_interval) for entry in self.entries}
+        self._since = {entry.name: None for entry in self.entries}
+        self._last_conn_error = {entry.name: None for entry in self.entries}
+        self._reopen_pending = {entry.name: [] for entry in self.entries}
+        self._pending_clean = {}
+        self._stats = {}  # run()'s counters, set when run() starts
+        self._queue = None  # run()'s task queue, set when the loop starts
         self.forward_common_files = list(forward_common_files or [])
         self.forward_files = list(forward_files or [])
         self.backward_files = list(backward_files or [])
@@ -305,7 +342,9 @@ class _PoolDispatcher:
         again, a batch that was in flight is rebuilt on its entry and its
         already-submitted jobs are picked up, and a batch that cannot be
         rebuilt counts as one failed attempt and returns to the queue.
-        Without a record the stage starts from scratch, as in P3a.
+        Without a record the stage starts from scratch, as in P3a.  An
+        entry whose dpdispatcher call raises pauses, reconnects and
+        continues where it stopped (P4b); the other entries carry on.
         """
         tasks = [os.fspath(t) if not isinstance(t, str) else t for t in tasks]
         for task in tasks:
@@ -318,30 +357,32 @@ class _PoolDispatcher:
             entry.name: {"tasks": 0, "batches": 0, "failures": 0}
             for entry in self.entries
         }
+        self._stats = stats  # also used when a batch reopens on a reconnect
         self._record = self._load_record(tasks)
 
         if not tasks:
             self._log_summary(stats)
             return stats
 
-        # one machine object (one connection) per entry, for the whole stage
+        # one machine object (one connection) per entry, for the whole
+        # stage; an entry whose machine cannot be built starts in
+        # trouble and reconnects on its pauses, and the batches the
+        # record has for it wait for that (P4b rule 7)
         for entry in self.entries:
-            machine_dict = dict(entry.machine_dict)
-            # a pool's failed jobs come back to the dispatcher at once
-            # instead of being resubmitted on the same machine up to
-            # dpdispatcher's default retry_count (P4a rule 1); an entry
-            # that sets retry_count keeps its value
-            machine_dict.setdefault("retry_count", 0)
-            machine_dict["local_root"] = self.stage_dir
-            entry.machine = Machine.load_from_dict(machine_dict)
+            try:
+                entry.machine = Machine.load_from_dict(self._machine_dict(entry))
+            except Exception as e:
+                self._entry_trouble(entry, None, e)
 
         queue, inflight, busy = self._reopen_batches(stats)
+        self._queue = queue  # _batch_start_failed requeues into it
         attempts = self._record["attempts"]
 
-        while queue or inflight:
+        while queue or inflight or self._reopen_pending_count():
             if queue and not inflight and not self._has_active():
                 # every entry got dropped while tasks were still waiting
                 raise RuntimeError(self._no_active_error(queue))
+            self._wake_paused(inflight, busy)
             started = self._dispatch_pass(queue, inflight, busy, stats)
             if not started and queue and not inflight and self._has_active():
                 # every waiting task was failed by every active entry;
@@ -349,12 +390,22 @@ class _PoolDispatcher:
                 # "or waits" cannot end)
                 self._dispatch_pass(queue, inflight, busy, stats, relaxed=True)
             if not inflight:
+                if queue and self._has_ready():
+                    # the next pass's dispatch keeps things moving (P3a)
+                    pass
+                elif queue or self._reopen_pending_count():
+                    # work waits on paused entries and reconnects: sleep
+                    # until the earliest pause ends, not spin (rule 10)
+                    time.sleep(self._sleep_seconds())
                 continue
-            time.sleep(self.check_interval)
+            time.sleep(self._sleep_seconds())
             for batch in list(inflight):
-                if self._poll_batch(batch):
-                    entry = self.entries[batch.entry_index]
-                    self._finish_batch(batch, queue, attempts, stats)
+                entry = self.entries[batch.entry_index]
+                if self._in_trouble(entry):
+                    continue  # polled again after its reconnect (P4b rule 2)
+                if self._poll_batch(batch) is True and self._finish_batch(
+                    batch, queue, attempts, stats
+                ):
                     inflight.remove(batch)
                     busy.discard(entry.index)
 
@@ -369,10 +420,15 @@ class _PoolDispatcher:
         An entry skips the tasks another active entry already failed (P4a
         rule 2): it takes other queued tasks instead, or waits.  A relaxed
         pass ignores the skips when a pass would otherwise start nothing.
+        A paused entry takes nothing (P4b rule 2), and a batch whose jobs
+        never reached the scheduler is released by `_start_batch` and
+        does not enter the loop's in-flight list (P4b rule 5).
         """
         started = False
         for entry in self.entries:
             if not self._active[entry.name] or entry.index in busy or not queue:
+                continue
+            if not self._ready(entry):
                 continue
             capacity = entry.max_jobs * entry.group_size
             batch_tasks = self._take_tasks(entry, queue, capacity, relaxed)
@@ -387,10 +443,10 @@ class _PoolDispatcher:
             self._record["next_batch"] += 1
             for task in batch_tasks:
                 self._tried.setdefault(task, []).append(entry.name)
-            self._start_batch(batch, stats)
-            inflight.append(batch)
-            busy.add(entry.index)
-            started = True
+            if self._start_batch(batch, stats):
+                inflight.append(batch)
+                busy.add(entry.index)
+                started = True
         return started
 
     def _take_tasks(self, entry, queue, capacity, relaxed) -> tuple:
@@ -422,6 +478,157 @@ class _PoolDispatcher:
 
     def _has_active(self) -> bool:
         return any(self._active[entry.name] for entry in self.entries)
+
+    # ------------------------------------------------- entry trouble (P4b)
+
+    def _in_trouble(self, entry) -> bool:
+        """A pause is set: the entry gets no batches and no polls until
+        its reconnect (P4b rule 2).  Paused entries still count as
+        active for P4a's rules (rule 10).
+        """
+        return self._retry_at[entry.name] is not None
+
+    def _ready(self, entry) -> bool:
+        """Active, with a live machine and no pending pause."""
+        return (
+            self._active[entry.name]
+            and entry.machine is not None
+            and self._retry_at[entry.name] is None
+        )
+
+    def _has_ready(self) -> bool:
+        return any(self._ready(entry) for entry in self.entries)
+
+    def _reopen_pending_count(self) -> int:
+        return sum(len(recs) for recs in self._reopen_pending.values())
+
+    def _sleep_seconds(self) -> float:
+        """The loop's nap: check_interval, or until the earliest pause
+        ends when every entry able to work is paused (P4b rule 10) -
+        never longer than check_interval.
+        """
+        active = [entry for entry in self.entries if self._active[entry.name]]
+        if active and all(
+            entry.machine is None or self._in_trouble(entry) for entry in active
+        ):
+            ends = [
+                self._retry_at[entry.name]
+                for entry in active
+                if self._retry_at[entry.name] is not None
+            ]
+            if ends:
+                return max(0.0, min(self.check_interval, min(ends) - time.time()))
+        return self.check_interval
+
+    def _machine_dict(self, entry) -> dict:
+        """The entry's machine dict as every build of it uses it: the
+        given one, with retry_count 0 (P4a rule 1) and local_root at the
+        stage folder.  Rebuilding from it must not change a submission
+        hash (P4b rule 3), and for an SSH machine it does not.
+        """
+        machine_dict = dict(entry.machine_dict)
+        machine_dict.setdefault("retry_count", 0)
+        machine_dict["local_root"] = self.stage_dir
+        return machine_dict
+
+    @staticmethod
+    def _error_text(error) -> str:
+        return f"{type(error).__name__}: {error}"
+
+    def _entry_trouble(self, entry, batch, error) -> None:
+        """Rule 2: the entry is in trouble.  It pauses (first
+        check_interval, doubling per error in a row up to MAX_PAUSE),
+        gets no batches and no polls until its reconnect, and the run's
+        give-up timer starts at the first error of the trouble.  The
+        warning names stage, entry, batch, error and the retry time.
+        Nothing here counts an attempt or touches the failure streak.
+        """
+        now = time.time()
+        name = entry.name
+        if self._since[name] is None:
+            self._since[name] = now
+        pause = self._pause[name]
+        self._pause[name] = min(2 * pause, MAX_PAUSE)
+        self._retry_at[name] = now + pause
+        self._last_conn_error[name] = self._error_text(error)
+        where = f" batch {batch.label}" if batch is not None else ""
+        held = ""
+        if (
+            batch is not None
+            and batch.submission is not None
+            and self._job_ids(batch.submission)
+        ):
+            held = "; its batch stays in flight"
+        dlog.warning(
+            f"{self.stage}: entry '{name}'{where} hit "
+            f"{self._error_text(error)}{held}; pausing, retrying in {pause:g} s "
+            f"(in trouble since {now - self._since[name]:.1f} s)"
+        )
+
+    def _entry_ok(self, entry) -> None:
+        """Rule 9: one trouble-free start or poll resets the pause and
+        the timer.
+        """
+        self._since[entry.name] = None
+        self._pause[entry.name] = float(self.check_interval)
+        self._retry_at[entry.name] = None
+
+    def _close_machine(self, entry) -> None:
+        """Rule 3: close the old machine's connection, ignoring errors
+        from it; an entry never holds more than one machine at a time.
+        """
+        if entry.machine is None:
+            return
+        close = getattr(getattr(entry.machine, "context", None), "close", None)
+        if close is not None:
+            try:
+                close()
+            except Exception:  # noqa: S110 - rule 3: closing is best effort
+                pass
+        entry.machine = None
+
+    def _wake_paused(self, inflight, busy) -> None:
+        """Reconnect every active entry whose pause has ended; give up
+        on entries in trouble longer than unreachable_timeout (rule 8).
+        """
+        now = time.time()
+        for entry in self.entries:
+            if not self._active[entry.name]:
+                continue
+            when = self._retry_at[entry.name]
+            if when is None or when > now:
+                continue
+            since = self._since[entry.name]
+            if since is not None and now - since > self.unreachable_timeout:
+                self._give_up_entry(entry, inflight, busy, now - since)
+                continue
+            self._reconnect(entry, inflight, busy)
+
+    def _reconnect(self, entry, inflight, busy) -> None:
+        """Rule 3: one connection to pick up where the entry stopped -
+        the folder it could not clean, the recorded batches that waited
+        for it, the batch it still holds.  A failed rebuild just pauses
+        it again with the doubling delay.
+        """
+        self._close_machine(entry)
+        try:
+            entry.machine = Machine.load_from_dict(self._machine_dict(entry))
+        except Exception as e:
+            self._entry_trouble(entry, None, e)
+            return
+        self._retry_at[entry.name] = None
+        left = self._pending_clean.pop(entry.name, None)
+        if left is not None and not self._clean_left_folder(entry, left):
+            self._pending_clean[entry.name] = left
+            return
+        for rec in list(self._reopen_pending[entry.name]):
+            status = self._reopen_one(entry, rec, inflight, busy)
+            if status == "defer":
+                return  # paused again; the rest wait for the next pause
+            self._reopen_pending[entry.name].remove(rec)
+        held = [b for b in inflight if b.entry_index == entry.index]
+        if held:
+            self._continue_batch(entry, held[0])
 
     # ------------------------------------------------------- restart record
 
@@ -524,7 +731,9 @@ class _PoolDispatcher:
     def _reopen_batches(self, stats) -> tuple:
         """Where the loop starts after a restart: reattach every batch the
         record found in flight, drop what cannot be rebuilt, and build the
-        queue around both.
+        queue around both.  An entry that is already in trouble from the
+        machine builds keeps its recorded batches waiting for its first
+        reconnect (P4b rule 7).
         """
         inflight, busy = [], set()
         lost = []
@@ -534,20 +743,11 @@ class _PoolDispatcher:
                 self._lose_batch(rec, "the entry is no longer in the pool")
                 lost.extend(rec["tasks"])
                 continue
-            batch = _Batch(
-                stage=self.stage,
-                batch_id=rec["batch"],
-                entry_index=entry.index,
-                tasks=tuple(rec["tasks"]),
-            )
-            batch.submission = self._build_submission(batch)
-            if batch.submission.submission_hash != rec["hash"]:
-                self._lose_batch(rec, "the entry's configuration has changed")
-                lost.extend(rec["tasks"])
+            if entry.machine is None or self._in_trouble(entry):
+                self._reopen_pending[entry.name].append(rec)
                 continue
-            self._reattach_batch(batch, rec, stats)
-            inflight.append(batch)
-            busy.add(entry.index)
+            if self._reopen_one(entry, rec, inflight, busy) == "lost":
+                lost.extend(rec["tasks"])
         running = {task for rec in self._record["in_flight"] for task in rec["tasks"]}
         lost_set = set(lost)
         queue = deque(lost)  # retried tasks at the head, as after a failure
@@ -560,14 +760,48 @@ class _PoolDispatcher:
         )
         return queue, inflight, busy
 
-    def _reattach_batch(self, batch: _Batch, rec: dict, stats: dict) -> None:
-        """Pick a recorded batch back up; the caller verified its hash, so
-        this is the same submission.  Recovery is run_submission's: read
-        the <hash>.json P3a-fix1 keeps in the batch's remote folder and
-        take over the jobs it lists - nothing is submitted anew.
+    def _reopen_one(self, entry, rec: dict, inflight, busy) -> str:
+        """Reattach one recorded batch on (re)connected entry: rebuild it,
+        and when the hash proves it is the same batch, pick it up the way
+        run_submission's recovery does - read the <hash>.json P3a-fix1
+        keeps in the batch's remote folder and take over the jobs it
+        lists; nothing is submitted anew.  "ok": in flight again;
+        "lost": dropped via _lose_batch; "defer": a call failed, the rec
+        waits in the record for the entry's next pause (P4b rules 7/11).
         """
-        entry = self.entries[batch.entry_index]
+        batch = _Batch(
+            stage=self.stage,
+            batch_id=rec["batch"],
+            entry_index=entry.index,
+            tasks=tuple(rec["tasks"]),
+        )
+        try:
+            batch.submission = self._build_submission(batch)
+        except Exception as e:
+            self._entry_trouble(entry, None, e)
+            return "defer"
+        if batch.submission.submission_hash != rec["hash"]:
+            self._lose_batch(rec, "the entry's configuration has changed")
+            return "lost"
+        try:
+            self._bind(batch)
+            batch.submission.try_recover_from_json()
+            batch.submission.update_submission_state()
+            if not batch.submission.check_all_finished():
+                # an earlier run may have died before submitting this
+                # batch; the handler then submits it now, as any fresh
+                # batch
+                batch.submission.upload_jobs()
+                batch.submission.handle_unexpected_submission_state(
+                    continue_on_failure=True
+                )
+            batch.submission.submission_to_json()
+        except Exception as e:
+            self._entry_trouble(entry, batch, e)
+            return "defer"
         batch.started = time.time()
+        self._entry_ok(entry)
+        stats = self._stats
         stats[entry.name]["batches"] += 1
         dlog.info(
             f"{self.stage}: entry '{entry.name}' batch {batch.label} restarts: "
@@ -575,19 +809,11 @@ class _PoolDispatcher:
         )
         for task in batch.tasks:
             self._tried.setdefault(task, []).append(entry.name)
-        self._bind(batch)
-        batch.submission.try_recover_from_json()
-        batch.submission.update_submission_state()
-        if not batch.submission.check_all_finished():
-            batch.submission.upload_jobs()
-            # an earlier run may have died before submitting this batch;
-            # the handler then submits it now, as any fresh batch
-            batch.submission.handle_unexpected_submission_state(
-                continue_on_failure=True
-            )
-        batch.submission.submission_to_json()
         self._inflight_rec(batch)["job_ids"] = self._job_ids(batch.submission)
         self._write_record()
+        inflight.append(batch)
+        busy.add(entry.index)
+        return "ok"
 
     def _lose_batch(self, rec: dict, reason: str) -> None:
         """Rebuild failed: the batch's jobs stay untouched on that machine
@@ -680,51 +906,106 @@ class _PoolDispatcher:
         submission.generate_jobs()
         return submission
 
-    def _start_batch(self, batch: _Batch, stats: dict) -> None:
+    def _start_batch(self, batch: _Batch, stats: dict) -> bool:
+        """Build and submit a batch; False when P4b rule 5 released it.
+
+        Every dpdispatcher call of the start - the submission's own bind
+        of the entry's context included - is guarded (P4b rule 1): if the
+        entry hit trouble and any job of the batch has a job ID, the
+        batch stays in flight and the caller adds it to the loop's lists
+        (rule 4); if none arrived at the scheduler, nothing runs for it
+        and it ends here as a failed batch (rule 5).
+        """
         entry = self.entries[batch.entry_index]
         batch.started = time.time()
-        batch.submission = self._build_submission(batch)
         stats[entry.name]["batches"] += 1
-        # from here the record knows the batch, with its hash: a restart
-        # finds and reattaches it, or warns about the jobs it left behind
-        self._record["in_flight"].append(
-            {
-                "batch": batch.batch_id,
-                "entry": entry.name,
-                "tasks": list(batch.tasks),
-                "hash": batch.submission.submission_hash,
-                "job_ids": [],
-            }
-        )
-        self._write_record()
         dlog.info(
             f"{self.stage}: entry '{entry.name}' batch {batch.label} starts: "
             f"{len(batch.tasks)} tasks"
         )
-        # the one bind of this batch: the entry keeps at most one batch in
-        # flight, so the machine's context stays bound to it until _finish_batch
-        self._bind(batch)
-        # the order of run_submission: ask the state first (None becomes
-        # unsubmitted), then stage the files, then let the handler submit
-        batch.submission.update_submission_state()
-        batch.submission.upload_jobs()
-        # submits the jobs (dpdispatcher's unsubmitted -> waiting)
-        batch.submission.handle_unexpected_submission_state(continue_on_failure=True)
-        # dpdispatcher's recovery record: the jobs' scheduler IDs in the
-        # batch's remote folder, so P3b can reconnect after a restart
-        batch.submission.submission_to_json()
+        try:
+            batch.submission = self._build_submission(batch)
+            # from here the record knows the batch, with its hash: a restart
+            # finds and reattaches it, or warns about the jobs it left behind
+            self._record["in_flight"].append(
+                {
+                    "batch": batch.batch_id,
+                    "entry": entry.name,
+                    "tasks": list(batch.tasks),
+                    "hash": batch.submission.submission_hash,
+                    "job_ids": [],
+                }
+            )
+            self._write_record()
+            # the one bind of this batch: the entry keeps at most one batch
+            # in flight, so the binding stays correct through the batch's
+            # polls, and SSHContext.bind_submission does remote I/O
+            self._bind(batch)
+            # the order of run_submission: ask the state first (None becomes
+            # unsubmitted), then stage the files, then let the handler submit
+            batch.submission.update_submission_state()
+            batch.submission.upload_jobs()
+            # submits the jobs (dpdispatcher's unsubmitted -> waiting)
+            batch.submission.handle_unexpected_submission_state(
+                continue_on_failure=True
+            )
+            # dpdispatcher's recovery record: the jobs' scheduler IDs in the
+            # batch's remote folder, so P3b can reconnect after a restart
+            batch.submission.submission_to_json()
+        except Exception as e:
+            return self._batch_start_failed(batch, e)
         # and here, now that the jobs have IDs (a restart that cannot
         # reattach names them in its warning)
         self._inflight_rec(batch)["job_ids"] = self._job_ids(batch.submission)
         self._write_record()
+        self._entry_ok(entry)  # a trouble-free start clears the trouble
+        return True
 
-    def _poll_batch(self, batch: _Batch) -> bool:
-        """Update one batch's state; return True when it needs no more polls."""
+    def _batch_start_failed(self, batch: _Batch, error) -> bool:
+        """A guarded start hit trouble: rule 4 keeps the batch when a job
+        of it reached the scheduler; rule 5 ends it as a failed batch
+        otherwise - tasks to the queue head, one attempt, avoidance,
+        failure streak - and leaves its remote folder (it may be staged
+        already) for the entry's reconnect to clean.
+        """
+        entry = self.entries[batch.entry_index]
+        if batch.submission is not None and self._job_ids(batch.submission):
+            self._entry_trouble(entry, batch, error)  # held: rules 4 and 11
+            return True
+        self._entry_trouble(entry, batch, error)
+        self._record["in_flight"].remove(self._inflight_rec(batch))
+        self._write_record()
+        if batch.submission is not None:
+            self._pending_clean[entry.name] = batch.submission
+        gave_up = []
+        for task in batch.tasks:
+            self._avoided.setdefault(task, set()).add(entry.index)
+            self._record["attempts"][task] += 1
+            if self._record["attempts"][task] >= self.max_attempts:
+                gave_up.append(task)
+        self._judge_entry(entry, self._error_text(error))
+        if gave_up:
+            raise RuntimeError(self._gave_up_message(gave_up))
+        queue = self._queue
+        queue.extendleft(reversed(batch.tasks))  # retried at the head (P4a)
+        return False
+
+    def _poll_batch(self, batch: _Batch):
+        """Update one batch's state; True when it needs no more polls,
+        False while it runs, None when the entry hit trouble and the
+        batch waits for its reconnect (P4b rule 4: the jobs stay).
+        """
+        entry = self.entries[batch.entry_index]
         submission = batch.submission
-        submission.update_submission_state()
-        submission.handle_unexpected_submission_state(continue_on_failure=True)
-        # keep the record's job IDs and states current (P3b)
-        submission.submission_to_json()
+        try:
+            submission.update_submission_state()
+            submission.handle_unexpected_submission_state(continue_on_failure=True)
+            # keep the record's job IDs and states current (P3b)
+            submission.submission_to_json()
+            finished = submission.check_all_finished()
+        except Exception as e:
+            self._entry_trouble(entry, batch, e)
+            return None
         # an entry that sets retry_count: dpdispatcher may have resubmitted
         # a job inside this poll, under a new scheduler ID - the record
         # follows it, so a warning about jobs left behind names the jobs
@@ -734,10 +1015,15 @@ class _PoolDispatcher:
         if job_ids != rec["job_ids"]:
             rec["job_ids"] = job_ids
             self._write_record()
-        return submission.check_all_finished()
+        self._entry_ok(entry)  # a trouble-free poll clears the trouble
+        return finished
 
     def _finish_batch(self, batch: _Batch, queue: deque, attempts: dict, stats: dict):
-        """Download and judge a finished batch; requeue what did not finish."""
+        """Download and judge a finished batch; requeue what did not
+        finish.  False means a guarded dpdispatcher call failed: nothing
+        was judged or recorded, the batch stays in flight and continues
+        after the entry's reconnect (P4b rule 4, finish steps included).
+        """
         entry = self.entries[batch.entry_index]
         submission = batch.submission
         duration = time.time() - batch.started
@@ -746,22 +1032,36 @@ class _PoolDispatcher:
         try:
             submission.try_download_result()
         except Exception as e:
-            # missing or unreadable results: the per-task file check below
-            # turns them into unfinished tasks of this batch
-            dlog.warning(
-                f"{self.stage}: entry '{entry.name}' batch {batch.label}: "
-                f"could not download results: {e}"
-            )
+            if batch.download_trouble:
+                # this download already failed once and survived a full
+                # reconnect cycle: it is the missing-results report of
+                # P3a-fix1 (an unmatched backward pattern raises here),
+                # not trouble - the file check below judges the tasks
+                dlog.warning(
+                    f"{self.stage}: entry '{entry.name}' batch {batch.label}: "
+                    f"could not download results: {e}"
+                )
+            else:
+                # a failing download is trouble (P4b): the batch waits
+                # for the entry's reconnect and downloads then
+                batch.download_trouble = True
+                self._entry_trouble(entry, batch, e)
+                return False
         # the unfinished jobs' stderr excerpts (dpdispatcher's
         # <job_hash>_last_err_file) into the stage folder, before the
         # remote folder goes away; no-op when every job succeeded
         try:
             submission.try_download_error_info()
         except Exception as e:
-            dlog.warning(
-                f"{self.stage}: entry '{entry.name}' batch {batch.label}: "
-                f"could not download error info: {e}"
-            )
+            if batch.error_info_trouble:
+                dlog.warning(
+                    f"{self.stage}: entry '{entry.name}' batch {batch.label}: "
+                    f"could not download error info: {e}"
+                )
+            else:
+                batch.error_info_trouble = True
+                self._entry_trouble(entry, batch, e)
+                return False
         finished, unfinished = [], []
         for task, task_obj in zip(batch.tasks, submission.belonging_tasks, strict=True):
             if (
@@ -791,14 +1091,21 @@ class _PoolDispatcher:
         # raise FileExistsError when both exist).  With unique hashes and
         # the context bound to this batch since its start, clean_jobs only
         # ever touches this batch's own folder.
-        submission.clean_jobs()
+        try:
+            submission.clean_jobs()
+        except Exception as e:
+            # the outcome is already in the record, so the batch stays
+            # finished (P4b rule 6); the entry removes the folder when
+            # it reconnects, before it binds another batch
+            self._pending_clean[entry.name] = submission
+            self._entry_trouble(entry, None, e)
         if not unfinished:
             self._failed_streak[entry.name] = 0  # a success resets the count
             dlog.info(
                 f"{self.stage}: entry '{entry.name}' batch {batch.label} succeeded "
                 f"in {duration:.1f}s: {len(finished)} tasks"
             )
-            return
+            return True
 
         stats[entry.name]["failures"] += 1
         for task in unfinished:
@@ -818,8 +1125,101 @@ class _PoolDispatcher:
         # (P4a rule 2), so a healthy entry retries them before any entry
         # grabs fresh work again
         queue.extendleft(reversed(unfinished))
+        return True
 
     # ------------------------------------------------- entry health (P4a)
+
+    def _continue_batch(self, entry, batch: _Batch) -> bool:
+        """Rule 4, on the entry's reconnect: bind the batch's own
+        Submission object to the rebuilt machine and run the step that
+        failed again - state update, submission of the jobs that never
+        got an ID (the handler leaves jobs with an ID running), recovery
+        file.  No attempt is counted and the failure streak is
+        untouched; a hash change would rename the batch's remote folder,
+        so the stage stops instead (P4b rule 3's hash check).
+        """
+        submission = batch.submission
+        rec = self._inflight_rec(batch)
+        try:
+            submission.bind_machine(entry.machine)
+        except Exception as e:
+            self._entry_trouble(entry, batch, e)
+            return False
+        if submission.submission_hash != rec["hash"]:
+            raise RuntimeError(
+                f"{self.stage}: entry '{entry.name}' batch {batch.label}: the "
+                f"rebuilt machine changed the batch's submission hash "
+                f"({submission.submission_hash} != {rec['hash']}); its remote "
+                "folder would be renamed, so the stage stops here"
+            )
+        try:
+            submission.update_submission_state()
+            if not submission.check_all_finished():
+                submission.handle_unexpected_submission_state(continue_on_failure=True)
+            submission.submission_to_json()
+        except Exception as e:
+            self._entry_trouble(entry, batch, e)
+            return False
+        job_ids = self._job_ids(submission)
+        if job_ids != rec["job_ids"]:
+            rec["job_ids"] = job_ids
+            self._write_record()
+        self._entry_ok(entry)
+        return True
+
+    def _clean_left_folder(self, entry, submission) -> bool:
+        """Remove, with the rebuilt machine, a remote folder an earlier
+        clean could not remove (P4b rules 5 and 6); the same hash check
+        as a continuation: a different hash would clean the wrong folder.
+        """
+        folder = submission.submission_hash
+        try:
+            submission.bind_machine(entry.machine)
+            if submission.submission_hash != folder:
+                raise RuntimeError(
+                    f"the rebuilt machine changed the submission hash of the "
+                    f"folder {folder} left to clean"
+                )
+            submission.clean_jobs()
+        except Exception as e:
+            self._entry_trouble(entry, None, e)
+            return False
+        self._entry_ok(entry)
+        return True
+
+    def _give_up_entry(self, entry, inflight, busy, seconds) -> None:
+        """Rule 8: an entry in trouble longer than unreachable_timeout is
+        dropped as in P4a with its last error; a batch it still holds,
+        or a recorded batch that waited for it, is lost the way P3b
+        loses one - the warning names the remote folder and the job IDs
+        to cancel, one attempt is counted and the tasks go to the other
+        entries.
+        """
+        name = entry.name
+        self._active[name] = False
+        last = self._last_conn_error[name] or "no connection attempt succeeded"
+        self._dropped[name] = (
+            f"dropped after being unreachable for {seconds:.0f} s, past "
+            f"unreachable_timeout {self.unreachable_timeout}; last error: {last}"
+        )
+        dlog.warning(f"{self.stage}: entry '{name}' is {self._dropped[name]}")
+        reason = f"the entry was unreachable for {seconds:.0f} s"
+        for batch in [b for b in inflight if b.entry_index == entry.index]:
+            rec = self._inflight_rec(batch)
+            inflight.remove(batch)
+            busy.discard(entry.index)
+            self._lose_batch(rec, reason)
+            self._queue.extendleft(reversed(rec["tasks"]))
+        for rec in self._reopen_pending[name]:
+            self._lose_batch(rec, reason)
+            self._queue.extendleft(reversed(rec["tasks"]))
+        self._reopen_pending[name] = []
+        left = self._pending_clean.pop(name, None)
+        if left is not None:
+            dlog.warning(
+                f"{self.stage}: entry '{name}' left its remote folder "
+                f"{left.submission_hash} behind; remove it by hand"
+            )
 
     def _judge_entry(self, entry, last_error: str) -> None:
         """Count a failed batch against the entry; drop it after enough.
@@ -828,17 +1228,26 @@ class _PoolDispatcher:
         more work for the rest of this run; the warning names it and its
         last error (P4a rule 3).  A success reset the streak in
         `_finish_batch`; dropping never touches a batch still in flight,
-        because a drop happens when the entry has just finished one.
+        because a drop happens when the entry has just finished one.  A
+        folder the entry still owed a clean on is named in the warning,
+        as P4b rule 6 asks.
         """
         self._failed_streak[entry.name] += 1
         if self._failed_streak[entry.name] >= self.disable_after:
             self._active[entry.name] = False
-            self._dropped[entry.name] = last_error
-            dlog.warning(
-                f"{self.stage}: entry '{entry.name}' is dropped after "
-                f"{self._failed_streak[entry.name]} failed batches; "
-                f"last error: {last_error}"
+            phrase = (
+                f"dropped after {self._failed_streak[entry.name]} failed "
+                f"batches; last error: {last_error}"
             )
+            self._dropped[entry.name] = phrase
+            left = self._pending_clean.pop(entry.name, None)
+            extra = ""
+            if left is not None:
+                extra = (
+                    f"; its remote folder {left.submission_hash} is left "
+                    "behind, remove it by hand"
+                )
+            dlog.warning(f"{self.stage}: entry '{entry.name}' is {phrase}{extra}")
 
     def _batch_error(self, submission, unfinished) -> str:
         """One sentence on why a batch failed, from what is on disk.
@@ -870,11 +1279,10 @@ class _PoolDispatcher:
         return "the jobs finished but the task check rejected their results"
 
     def _dropped_lines(self) -> list:
-        """The run's dropped entries with their last errors (rule 4)."""
+        """The run's dropped entries with their drop reasons (rule 4)."""
         return [
-            f"    entry '{name}' dropped after {self.disable_after} failed "
-            f"batches; last error: {error}"
-            for name, error in sorted(self._dropped.items())
+            f"    entry '{name}' {phrase}"
+            for name, phrase in sorted(self._dropped.items())
         ]
 
     def _gave_up_message(self, gave_up) -> str:

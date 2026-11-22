@@ -175,6 +175,25 @@ class TestPoolLoads(unittest.TestCase):
         self.assertNotIn("dispatch_pools", mdata)
         self.assertEqual(mdata["fp_command"], shell_entry()["command"])
 
+    def test_unreachable_timeout_reaches_the_pool(self):
+        # P4b: the option is accepted and lands in the stored pool
+        mdata = convert_mdata(
+            {
+                "fp": [shell_entry(), shell_entry()],
+                "dispatch": {"fp": {"unreachable_timeout": 60}},
+            },
+            pool_stages=POOL_STAGES,
+        )
+        pool = mdata["dispatch_pools"]["fp"]
+        self.assertEqual(pool["unreachable_timeout"], 60)
+        self.assertEqual(pool["max_attempts"], 3)  # the other defaults hold
+
+    def test_unreachable_timeout_default(self):
+        mdata = convert_mdata(
+            {"fp": [shell_entry(), shell_entry()]}, pool_stages=POOL_STAGES
+        )
+        self.assertEqual(mdata["dispatch_pools"]["fp"]["unreachable_timeout"], 7200)
+
 
 class TestPoolErrors(unittest.TestCase):
     """Requirement 3: every bad pool stops at startup, naming stage, entry
@@ -334,6 +353,33 @@ class TestPoolErrors(unittest.TestCase):
             "dispatch",
             "unknown stage",
             dispatch={"fp2": {"max_attempts": 1}},
+        )
+
+    def test_unreachable_timeout_zero(self):
+        self.assertBad(
+            [shell_entry(), shell_entry()],
+            "stage 'fp'",
+            "unreachable_timeout",
+            "positive",
+            dispatch={"fp": {"unreachable_timeout": 0}},
+        )
+
+    def test_unreachable_timeout_negative(self):
+        self.assertBad(
+            [shell_entry(), shell_entry()],
+            "stage 'fp'",
+            "unreachable_timeout",
+            "positive",
+            dispatch={"fp": {"unreachable_timeout": -1}},
+        )
+
+    def test_unreachable_timeout_wrong_type(self):
+        self.assertBad(
+            [shell_entry(), shell_entry()],
+            "stage 'fp'",
+            "unreachable_timeout",
+            "integer",
+            dispatch={"fp": {"unreachable_timeout": "10"}},
         )
 
 

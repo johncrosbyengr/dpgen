@@ -25,8 +25,14 @@ _ENTRY_POOL_FIELDS = ("name", "max_jobs", "accept")
 _ENTRY_FIELDS = _ENTRY_BASE_FIELDS + _ENTRY_POOL_FIELDS
 
 # Stage-wide dispatch options, from the top-level "dispatch" object of
-# machine.json; these are their defaults.
-_DISPATCH_DEFAULTS = {"max_attempts": 3, "disable_after": 2, "check_interval": 30}
+# machine.json; these are their defaults.  unreachable_timeout (P4b) is
+# how long an entry may stay unreachable before the stage gives up on it.
+_DISPATCH_DEFAULTS = {
+    "max_attempts": 3,
+    "disable_after": 2,
+    "check_interval": 30,
+    "unreachable_timeout": 7200,
+}
 
 _ENTRY_NAME_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -165,8 +171,8 @@ def _check_pool(stage, entries, stage_options):
     -------
     dict
         {"entries": [...], "max_attempts": ..., "disable_after": ...,
-         "check_interval": ...}; every entry has "name", "max_jobs",
-         "accept" and the resolved "group_size" filled in.
+         "check_interval": ..., "unreachable_timeout": ...}; every entry has
+         "name", "max_jobs", "accept" and the resolved "group_size" filled in.
     """
     machine_schema = Machine.arginfo()
     resources_schema = Resources.arginfo(detail_kwargs=True)
