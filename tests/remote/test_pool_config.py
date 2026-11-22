@@ -17,6 +17,8 @@ from .context import setUpModule  # noqa: F401
 REPO_ROOT = Path(test_dir).parent.parent
 FIXTURE = json.load(open(os.path.join(test_dir, "lab_fixture.json")))
 
+_ABSENT = object()  # a key that is not there at all
+
 
 def shell_entry(**overrides):
     """One minimal valid pool entry; overrides are merged on top."""
@@ -326,6 +328,14 @@ class TestPoolErrors(unittest.TestCase):
             dispatch={"fp": {"no_such_option": 1}},
         )
 
+    def test_dispatch_unknown_stage(self):
+        self.assertBad(
+            [shell_entry(), shell_entry()],
+            "dispatch",
+            "unknown stage",
+            dispatch={"fp2": {"max_attempts": 1}},
+        )
+
 
 class TestPoolStrictChecks(unittest.TestCase):
     """P2-fix1 requirement 2: the entry's machine and resources are checked
@@ -469,6 +479,137 @@ class TestPoolUnsupportedStages(unittest.TestCase):
         )
         self.assertEqual(converted["fp_command"], shell_entry()["command"])
         self.assertNotIn("dispatch_pools", converted)
+
+    def test_default_call_ignores_pool_entry_contents(self):
+        """Without pool_stages the later entries are not checked at all:
+        a bad local_root and a comment there are no error, only the
+        warning.
+        """
+        entry = shell_entry(
+            machine={
+                "batch_type": "Shell",
+                "context_type": "local",
+                "local_root": "/tmp/y",
+                "remote_root": "/tmp/dpgen_p2_test",
+            }
+        )
+        entry["_comment"] = "note"
+        mdata = {"fp": [shell_entry(), entry]}
+        with self._capture_warnings() as warnings:
+            converted = convert_mdata(mdata)
+        self.assertTrue(any("not supported" in line for line in warnings))
+        self.assertEqual(converted["fp_command"], shell_entry()["command"])
+        self.assertNotIn("dispatch_pools", converted)
+
+
+class TestPoolComments(unittest.TestCase):
+    """P2-fix2 requirement 1: in the objects the pool format adds, a key
+    starting with "_" or containing "comments" annotates; it is not checked
+    and does not reach mdata["dispatch_pools"].
+    """
+
+    def convert(self, fp=None, dispatch=None):
+        mdata = {}
+        if fp is not None:
+            mdata["fp"] = fp
+        if dispatch is not None:
+            mdata["dispatch"] = dispatch
+        return convert_mdata(mdata, pool_stages=POOL_STAGES)
+
+    def test_comment_key_in_entry(self):
+        entry = shell_entry()
+        entry["_comment"] = "that's all"
+        mdata = self.convert(fp=[shell_entry(), entry])
+        pool_entry = mdata["dispatch_pools"]["fp"]["entries"][1]
+        self.assertNotIn("_comment", pool_entry)
+        self.assertEqual(pool_entry["command"], entry["command"])
+        # legacy keys come from the first entry, which has no comment here
+        self.assertNotIn("fp__comment", mdata)
+
+    def test_comments_key_in_entry(self):
+        entry = shell_entry()
+        entry["my_comments"] = "annotated"
+        mdata = self.convert(fp=[shell_entry(), entry])
+        self.assertNotIn("my_comments", mdata["dispatch_pools"]["fp"]["entries"][1])
+
+    def test_comment_key_in_accept(self):
+        entry = shell_entry(accept={"sys_idx": [1], "_comment": "which systems"})
+        mdata = self.convert(fp=[shell_entry(), entry])
+        self.assertEqual(
+            mdata["dispatch_pools"]["fp"]["entries"][1]["accept"], {"sys_idx": [1]}
+        )
+
+    def test_comment_key_in_dispatch(self):
+        mdata = self.convert(
+            fp=[shell_entry(), shell_entry()],
+            dispatch={"_comment": "dispatch notes", "fp": {"max_attempts": 2}},
+        )
+        pool = mdata["dispatch_pools"]["fp"]
+        self.assertEqual(pool["max_attempts"], 2)
+        self.assertNotIn("_comment", pool)
+
+    def test_comment_key_in_dispatch_stage(self):
+        mdata = self.convert(
+            fp=[shell_entry(), shell_entry()],
+            dispatch={"fp": {"check_interval": 10, "_comment": "check often"}},
+        )
+        pool = mdata["dispatch_pools"]["fp"]
+        self.assertEqual(pool["check_interval"], 10)
+        self.assertNotIn("_comment", pool)
+        self.assertEqual(pool["max_attempts"], 3)  # defaults kept
+
+    def test_legacy_keys_match_one_entry_list(self):
+        """With a _comment on the first entry, the legacy keys of a pool
+        equal those of the same entry as a one-entry list.
+        """
+        entry0 = shell_entry()
+        entry0["_comment"] = "the fast one"
+        pooled = convert_mdata({"fp": [entry0, shell_entry()]}, pool_stages=POOL_STAGES)
+        single = convert_mdata({"fp": [dict(entry0)]})
+        legacy = {k: v for k, v in pooled.items() if k.startswith("fp_")}
+        legacy_single = {k: v for k, v in single.items() if k.startswith("fp_")}
+        self.assertEqual(legacy, legacy_single)
+        self.assertIn("fp__comment", legacy)  # today's copy rule kept
+
+
+class TestLocalRoot(unittest.TestCase):
+    """P2-fix2 requirement 2: entry machine local_root follows today's
+    make_submission rule: absent or "./", anything else is a startup error.
+    """
+
+    def entry_with_local_root(self, value):
+        machine = {"batch_type": "Shell", "context_type": "local"}
+        if value is not _ABSENT:
+            machine["local_root"] = value
+        return shell_entry(machine={**machine, "remote_root": "/tmp/dpgen_p2_test"})
+
+    def test_absent_local_root_passes(self):
+        entry = self.entry_with_local_root(_ABSENT)
+        mdata = convert_mdata({"fp": [shell_entry(), entry]}, pool_stages=POOL_STAGES)
+        self.assertEqual(
+            mdata["dispatch_pools"]["fp"]["entries"][1]["machine"], entry["machine"]
+        )
+
+    def test_dot_slash_local_root_passes_and_machine_is_kept(self):
+        entry = shell_entry()
+        mdata = convert_mdata({"fp": [shell_entry(), entry]}, pool_stages=POOL_STAGES)
+        self.assertEqual(
+            mdata["dispatch_pools"]["fp"]["entries"][1]["machine"], entry["machine"]
+        )
+
+    def test_other_local_root_values_fail(self):
+        for value in ("/tmp/y", None, "."):
+            with self.subTest(value):
+                with self.assertRaises(ValueError) as ctx:
+                    convert_mdata(
+                        {"fp": [shell_entry(), self.entry_with_local_root(value)]},
+                        pool_stages=POOL_STAGES,
+                    )
+                message = str(ctx.exception)
+                self.assertIn("stage 'fp'", message)
+                self.assertIn("entry 'entry1'", message)
+                self.assertIn("local_root", message)
+                self.assertIn("./", message)
 
 
 class TestRunIterEnablesPools(unittest.TestCase):

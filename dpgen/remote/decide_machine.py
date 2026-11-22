@@ -110,6 +110,8 @@ def _check_dispatch_options(dispatch, task_types):
     known_stages = set(task_types) | set(POOL_STAGES) | {"train"}
     options = {}
     for stage, stage_options in dispatch.items():
+        if _is_comment_key(stage):
+            continue
         if stage not in known_stages:
             raise ValueError(
                 f"machine.json 'dispatch': unknown stage '{stage}' "
@@ -121,6 +123,8 @@ def _check_dispatch_options(dispatch, task_types):
             )
         checked = dict(_DISPATCH_DEFAULTS)
         for name, value in stage_options.items():
+            if _is_comment_key(name):
+                continue
             if name not in _DISPATCH_DEFAULTS:
                 raise ValueError(
                     f"machine.json 'dispatch' stage '{stage}': unknown option "
@@ -181,7 +185,7 @@ def _check_pool(stage, entries, stage_options):
             return _entry_error(stage, label, message)
 
         for key in entry:
-            if key not in _ENTRY_FIELDS and "comments" not in key:
+            if key not in _ENTRY_FIELDS and not _is_comment_key(key):
                 raise bad(
                     f"unknown field '{key}' (known fields: {', '.join(_ENTRY_FIELDS)})"
                 )
@@ -208,7 +212,10 @@ def _check_pool(stage, entries, stage_options):
         accept = entry.get("accept", {})
         if not isinstance(accept, dict):
             raise bad(f"field 'accept' should be an object, got {accept!r}")
+        checked_accept = {}
         for key, value in accept.items():
+            if _is_comment_key(key):
+                continue
             if key == "sys_idx":
                 if not isinstance(value, list) or any(
                     not _is_int(item) for item in value
@@ -227,15 +234,16 @@ def _check_pool(stage, entries, stage_options):
                     f"'accept' key '{key}' is unknown (known keys: sys_idx, "
                     "natoms_min, natoms_max)"
                 )
+            checked_accept[key] = value
         if (
-            _is_int(accept.get("natoms_min"))
-            and _is_int(accept.get("natoms_max"))
-            and accept["natoms_min"] > accept["natoms_max"]
+            _is_int(checked_accept.get("natoms_min"))
+            and _is_int(checked_accept.get("natoms_max"))
+            and checked_accept["natoms_min"] > checked_accept["natoms_max"]
         ):
             raise bad(
                 "'accept' natoms_min "
-                f"({accept['natoms_min']}) is larger than natoms_max "
-                f"({accept['natoms_max']})"
+                f"({checked_accept['natoms_min']}) is larger than natoms_max "
+                f"({checked_accept['natoms_max']})"
             )
         if "group_size" in entry and not _is_int(entry["group_size"]):
             raise bad(
@@ -244,10 +252,21 @@ def _check_pool(stage, entries, stage_options):
         # machine and resources against dpdispatcher's argument schema, in
         # strict mode: a typo is reported at startup, not hours later.  The
         # resources are checked with the backend keys of this entry's own
-        # machine batch_type.
+        # machine batch_type.  local_root follows make_submission's rule
+        # (Dispatcher.py): absent or "./", with the absolute path filled in
+        # when the stage runs; the schemas are checked on copies, so the
+        # entry keeps its machine exactly as given.
+        machine_to_check = entry["machine"]
+        if "local_root" in machine_to_check and machine_to_check["local_root"] != "./":
+            raise bad(
+                "field 'machine' key 'local_root' must be \"./\", got "
+                f"{machine_to_check['local_root']!r}"
+            )
+        machine_to_check = dict(machine_to_check)
+        machine_to_check.setdefault("local_root", "./")
         try:
             machine_dict = machine_schema.normalize_value(
-                entry["machine"], trim_pattern="_*"
+                machine_to_check, trim_pattern="_*"
             )
             machine_schema.check_value(machine_dict, strict=True)
         except Exception as e:
@@ -265,12 +284,14 @@ def _check_pool(stage, entries, stage_options):
         group_size = entry["resources"].get("group_size", 1)
         if group_size == 1:
             group_size = entry.get("group_size", 1)
-        checked_entry = dict(entry)
+        checked_entry = {
+            key: value for key, value in entry.items() if not _is_comment_key(key)
+        }
         checked_entry.update(
             {
                 "name": name,
                 "max_jobs": max_jobs,
-                "accept": accept,
+                "accept": checked_accept,
                 "group_size": group_size,
             }
         )
@@ -280,6 +301,14 @@ def _check_pool(stage, entries, stage_options):
 
 def _entry_error(stage, label, message):
     return ValueError(f"machine.json stage '{stage}' entry '{label}': {message}")
+
+
+def _is_comment_key(key):
+    """A key of the pool format that only annotates: upstream DP-GEN skips
+    stage keys containing "comments", dpdispatcher skips keys starting with
+    "_" (for example "_comment").
+    """
+    return isinstance(key, str) and (key.startswith("_") or "comments" in key)
 
 
 def _is_int(value):
