@@ -13,12 +13,14 @@ submission, which is what the restart record of P3b will rely on.
 
 The loop is single-threaded: all submissions of the stage are background
 dpdispatcher work, and the dispatcher polls them in turn every
-`check_interval` seconds.  Because the entries share the stage process,
-the machine context (one connection per entry) is rebound to a batch's
-submission before every dpdispatcher call, so nothing reads a stale path.
-No code path here uses the process current directory: the absolute local
-root of every submission is the stage folder, and dpdispatcher's staging,
-scripts and status checks all run through that and the remote roots.
+`check_interval` seconds.  An entry's machine (one connection) is bound to
+its batch once, when the batch starts; each entry has at most one batch in
+flight, so the binding stays correct through the batch's polls, and the
+binding of the SSH context, which does remote I/O, never repeats per
+poll.  No code path here uses the process current directory: the absolute
+local root of every submission is the stage folder, and dpdispatcher's
+staging, scripts and status checks all run through that and the remote
+roots.
 
 Later packets build on this without changing it: P3b persists and replays
 the batch records, P4 replaces the minimal failure rule (a failed batch
@@ -28,6 +30,7 @@ connect the dispatcher to the fp and model_devi steps.  `disable_after` is
 carried through the pool but unused until P4.
 """
 
+import glob
 import os
 import time
 from collections import deque
@@ -82,7 +85,9 @@ def run_stage_on_pool(
     forward_files, backward_files : list of str, optional
         Per-task forward and backward files, relative to the task folder.
         A task counts as finished only when all backward files are in its
-        local folder after a succeeding batch.
+        local folder after a succeeding batch; a backward name may also be
+        a directory or, as dpdispatcher allows, a wildcard pattern that
+        must match at least one path.
     outlog, errlog : str, optional
         Log names, as today's stage passes them to dpdispatcher's Task.
     task_check : callable, optional
@@ -368,17 +373,26 @@ class _PoolDispatcher:
             f"{self.stage}: entry '{entry.name}' batch {batch.label} starts: "
             f"{len(batch.tasks)} tasks"
         )
+        # the one bind of this batch: the entry keeps at most one batch in
+        # flight, so the machine's context stays bound to it until _finish_batch
         self._bind(batch)
+        # the order of run_submission: ask the state first (None becomes
+        # unsubmitted), then stage the files, then let the handler submit
+        batch.submission.update_submission_state()
         batch.submission.upload_jobs()
         # submits the jobs (dpdispatcher's unsubmitted -> waiting)
         batch.submission.handle_unexpected_submission_state(continue_on_failure=True)
+        # dpdispatcher's recovery record: the jobs' scheduler IDs in the
+        # batch's remote folder, so P3b can reconnect after a restart
+        batch.submission.submission_to_json()
 
     def _poll_batch(self, batch: _Batch) -> bool:
         """Update one batch's state; return True when it needs no more polls."""
         submission = batch.submission
-        self._bind(batch)
         submission.update_submission_state()
         submission.handle_unexpected_submission_state(continue_on_failure=True)
+        # keep the record's job IDs and states current (P3b)
+        submission.submission_to_json()
         return submission.check_all_finished()
 
     def _finish_batch(self, batch: _Batch, queue: deque, attempts: dict, stats: dict):
@@ -386,7 +400,6 @@ class _PoolDispatcher:
         entry = self.entries[batch.entry_index]
         submission = batch.submission
         duration = time.time() - batch.started
-        self._bind(batch)
         # results of the jobs that succeeded, partial downloads included;
         # tasks of failed jobs are reported unfinished by the check below
         try:
@@ -397,6 +410,16 @@ class _PoolDispatcher:
             dlog.warning(
                 f"{self.stage}: entry '{entry.name}' batch {batch.label}: "
                 f"could not download results: {e}"
+            )
+        # the unfinished jobs' stderr excerpts (dpdispatcher's
+        # <job_hash>_last_err_file) into the stage folder, before the
+        # remote folder goes away; no-op when every job succeeded
+        try:
+            submission.try_download_error_info()
+        except Exception as e:
+            dlog.warning(
+                f"{self.stage}: entry '{entry.name}' batch {batch.label}: "
+                f"could not download error info: {e}"
             )
         finished, unfinished = [], []
         for task, task_obj in zip(batch.tasks, submission.belonging_tasks, strict=True):
@@ -409,13 +432,19 @@ class _PoolDispatcher:
             else:
                 unfinished.append(task)
         stats[entry.name]["tasks"] += len(finished)
+        # the batch's remote folder is removed whether it succeeded or
+        # failed, and before the entry starts its next batch: an SSH
+        # context's bind_submission would otherwise rename the folder of
+        # the previous batch into the next one, task tags included (or
+        # raise FileExistsError when both exist).  With unique hashes and
+        # the context bound to this batch since its start, clean_jobs only
+        # ever touches this batch's own folder.
+        submission.clean_jobs()
         if not unfinished:
             dlog.info(
                 f"{self.stage}: entry '{entry.name}' batch {batch.label} succeeded "
                 f"in {duration:.1f}s: {len(finished)} tasks"
             )
-            self._bind(batch)
-            submission.clean_jobs()  # our own remote folder only; hashes are unique
             return
 
         stats[entry.name]["failures"] += 1
@@ -442,18 +471,36 @@ class _PoolDispatcher:
     # --------------------------------------------------------------- helpers
 
     def _bind(self, batch: _Batch) -> None:
-        # the entry's one connection is shared by its batches; dpdispatcher
-        # reads the submission's roots from the context, so point it at the
-        # batch that is about to be touched (paths only, no I/O)
+        # bind the entry's one connection to its batch, once, at batch
+        # start: with at most one batch in flight the binding stays correct
+        # until _finish_batch, and SSHContext.bind_submission does remote
+        # I/O (mkdir, and recovery moves of the previous folder), so it
+        # must not repeat per poll
         self.entries[batch.entry_index].machine.context.bind_submission(
             batch.submission
         )
 
     def _results_present(self, task: str) -> bool:
+        """Whether every declared backward file arrived in the local folder.
+
+        Names may be directories (LAMMPS exploration's `traj`, ABACUS's
+        `OUT.ABACUS`) or dpdispatcher wildcard patterns (`*.lammpstrj`);
+        a pattern counts when it matches at least one path.
+        """
         task_dir = os.path.join(self.stage_dir, task)
-        return all(
-            os.path.isfile(os.path.join(task_dir, name)) for name in self.backward_files
-        )
+        for name in self.backward_files:
+            if any(wildcard in name for wildcard in "*?["):
+                matches = glob.glob(
+                    os.path.join(glob.escape(task_dir), name), include_hidden=True
+                )
+                if not matches:
+                    return False
+            elif not (
+                os.path.isfile(os.path.join(task_dir, name))
+                or os.path.isdir(os.path.join(task_dir, name))
+            ):
+                return False
+        return True
 
     def _log_summary(self, stats: dict) -> None:
         for name, entry_stats in stats.items():

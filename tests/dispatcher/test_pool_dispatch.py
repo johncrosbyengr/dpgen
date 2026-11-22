@@ -8,10 +8,12 @@ log, and touch a result file; markers can make them fail or hold back
 their results.
 """
 
+import json
 import logging
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -64,9 +66,11 @@ class PoolDispatchTest(unittest.TestCase):
         sleep=0.0,
         stamps=None,
         fail_marker=None,
+        fail_runs=None,
         fail_exit=1,
         write_result=True,
         echo=None,
+        stderr=None,
     ):
         """One line for dpdispatcher's task script.
 
@@ -76,8 +80,22 @@ class PoolDispatchTest(unittest.TestCase):
         parts = []
         if echo is not None:
             parts.append(f"echo {echo};")
+        if stderr is not None:
+            parts.append(f"echo {stderr} >&2;")
         if fail_marker is not None:
             parts.append(f'if [ -e "{fail_marker}" ]; then exit {fail_exit}; fi;')
+        if fail_runs is not None:
+            # a counter file: the first `count` RUNS of the command fail.
+            # dpdispatcher reruns a failing job's script retry_count+1
+            # times (4 by default) before marking it failed, so failing
+            # exactly that many runs sinks one whole batch and spares
+            # every batch after it
+            counter, count = fail_runs
+            parts.append(
+                f'n=$(cat "{counter}" 2>/dev/null || echo 0); '
+                f'if [ "$n" -lt {count} ]; then echo $((n+1)) > "{counter}"; '
+                f"exit {fail_exit}; fi;"
+            )
         if stamps is not None:
             parts.append(
                 f'echo "start $$ $(basename "$PWD") $(date +%s%N)" >>"{stamps}";'
@@ -370,6 +388,225 @@ class PoolDispatchTest(unittest.TestCase):
             run_stage_on_pool("fp", tasks, {"entries": [zero_group]}, self.stage)
         with self.assertRaises(ValueError):
             self.dispatch([tasks[0], tasks[0]], [self.entry("a", "true")])
+
+    def run_wrapped(self, tasks, entries, on_machine=None, **kwargs):
+        """dispatch() with a hook on every machine object as it is created."""
+        original = pool_module.Machine
+        created = []
+
+        class WrappingMachine:
+            @staticmethod
+            def load_from_dict(machine_dict):
+                machine = original.load_from_dict(machine_dict)
+                if on_machine is not None:
+                    on_machine(machine, machine_dict)
+                created.append(machine)
+                return machine
+
+        pool_module.Machine = WrappingMachine
+        try:
+            stats = self.dispatch(tasks, entries, **kwargs)
+        finally:
+            pool_module.Machine = original
+        return stats, created
+
+    # ------------------------------------------------- batch folders/binding
+
+    def test_bind_never_sees_a_stale_remote_folder(self):
+        """When an entry rebinds for a new batch, no batch folder of that
+        entry is left on its remote root (an SSH context would rename the
+        stale folder into the new batch, task tags included).
+        """
+        tasks = self.make_tasks(8)
+        entries = [
+            self.entry(
+                "flaky",
+                self.fake_command(sleep=0.05, fail_runs=(self.root / "flaky_runs", 4)),
+            ),
+            self.entry("steady", self.fake_command(sleep=0.05)),
+        ]
+        records = []  # (entry, submission hash, directories, stale directories)
+        seen = {}
+
+        def on_machine(machine, machine_dict):
+            name = machine_dict["remote_root"].rsplit("remote_", 1)[1]
+            root = Path(machine_dict["remote_root"])
+            original_bind = machine.context.bind_submission
+
+            def bind_submission(submission):
+                hash_value = submission.submission_hash
+                directories = sorted(p.name for p in root.iterdir() if p.is_dir())
+                stale = [d for d in directories if d in seen.get(name, set())]
+                records.append((name, hash_value, directories, stale))
+                seen.setdefault(name, set()).add(hash_value)
+                return original_bind(submission)
+
+            machine.context.bind_submission = bind_submission
+
+        stats, _ = self.run_wrapped(tasks, entries, on_machine=on_machine)
+        self.assert_all_finished(tasks)
+        self.assertGreaterEqual(stats["flaky"]["failures"], 1)
+        self.assertGreaterEqual(stats["flaky"]["batches"], 2)
+        self.assertEqual(
+            sum(entry_stats["tasks"] for entry_stats in stats.values()), len(tasks)
+        )
+        self.assertTrue(records)
+        for name, _hash, _directories, stale in records:
+            self.assertEqual(stale, [], f"{name}: earlier batch folder at bind")
+
+    def test_bind_once_per_batch_not_per_poll(self):
+        """Slow batches span many polls; binding does not repeat per poll.
+
+        dpdispatcher binds inside Submission.__init__ and inside
+        generate_jobs, so a batch sees two binds from the library plus the
+        dispatcher's own one at batch start; a leak would add one per poll.
+        """
+        tasks = self.make_tasks(2)
+        entries = [self.entry("slow", self.fake_command(sleep=0.5))]
+        binds = {}
+
+        def on_machine(machine, _machine_dict):
+            original_bind = machine.context.bind_submission
+
+            def bind_submission(submission):
+                binds[submission.submission_hash] = (
+                    binds.get(submission.submission_hash, 0) + 1
+                )
+                return original_bind(submission)
+
+            machine.context.bind_submission = bind_submission
+
+        started = time.monotonic()
+        stats, _ = self.run_wrapped(tasks, entries, on_machine=on_machine)
+        elapsed = time.monotonic() - started
+        self.assert_all_finished(tasks)
+        self.assertEqual(stats["slow"]["batches"], 2)
+        self.assertGreaterEqual(len(binds), 2)
+        # every batch was polled at least four times over its lifetime
+        self.assertGreaterEqual(elapsed, 4 * INTERVAL * stats["slow"]["batches"])
+        for hash_value, count in binds.items():
+            self.assertGreaterEqual(count, 1)
+            self.assertLessEqual(count, 3, f"binds repeat per poll for {hash_value}")
+
+    # ---------------------------------------------------------- cleaning
+
+    def test_remote_roots_empty_after_failures(self):
+        """Failed batches are cleaned from the remote roots as well."""
+        tasks = self.make_tasks(4)
+        always_fail = self.root / "make_it_fail"
+        always_fail.touch()
+        entries = [
+            self.entry("ok", self.fake_command(sleep=0.02)),
+            self.entry("bad", self.fake_command(fail_marker=always_fail)),
+        ]
+        stats = self.dispatch(tasks, entries)
+        self.assert_all_finished(tasks)
+        self.assertGreaterEqual(stats["bad"]["failures"], 1)
+        for name in ("ok", "bad"):
+            self.assertEqual(list((self.root / f"remote_{name}").iterdir()), [])
+
+    def test_error_info_of_failed_batch(self):
+        """A failed batch leaves its stderr excerpt in the stage folder."""
+        tasks = self.make_tasks(1)
+        always_fail = self.root / "make_it_fail"
+        always_fail.touch()
+        entries = [
+            self.entry(
+                "bad",
+                self.fake_command(stderr="known_failure_line", fail_marker=always_fail),
+            )
+        ]
+        with self.assertRaises(RuntimeError):
+            self.dispatch(
+                tasks, entries, max_attempts=1, errlog="err.log", outlog="out.log"
+            )
+        excerpts = list(self.stage.glob("*_last_err_file"))
+        self.assertTrue(excerpts, "no <job_hash>_last_err_file in the stage folder")
+        self.assertTrue(
+            any("known_failure_line" in path.read_text() for path in excerpts),
+            f"none of {excerpts} carries the stderr of the failing command",
+        )
+
+    # ------------------------------------------------------- the record
+
+    def test_submission_json_records_job_ids(self):
+        """While a batch runs, its remote folder holds <hash>.json with the
+        job IDs, for dpdispatcher's recovery (P3b).
+        """
+        tasks = self.make_tasks(1)
+        entries = [self.entry("slow", self.fake_command(sleep=0.4))]
+        remote_root = self.root / "remote_slow"
+        observed = []
+
+        real_time = pool_module.time
+
+        class ProbingTime:
+            def __init__(self):
+                self.time = real_time.time
+                self.probed = False
+
+            def sleep(self, seconds):
+                real_time.sleep(seconds)
+                if not self.probed:
+                    self.probed = True
+                    observed.append(self.probe())
+
+            @staticmethod
+            def probe():
+                folders = [p for p in remote_root.iterdir() if p.is_dir()]
+                assert len(folders) == 1, folders
+                folder = folders[0]
+                json_path = folder / (folder.name + ".json")
+                assert json_path.is_file(), json_path
+                with open(json_path) as fp:
+                    record = json.load(fp)
+                jobs = record["belonging_jobs"]
+                assert jobs, record
+                for job in jobs:
+                    (job_data,) = job.values()
+                    assert job_data["job_id"] not in ("", None), job_data
+                return True
+
+        stub = ProbingTime()
+        pool_module.time = stub
+        try:
+            stats = self.dispatch(tasks, entries)
+        finally:
+            pool_module.time = real_time
+        self.assert_all_finished(tasks)
+        self.assertEqual(stats["slow"]["batches"], 1)
+        self.assertEqual(observed, [True])
+
+    # ------------------------------------------------- backward file kinds
+
+    def test_backward_directory_counts_as_result(self):
+        """A backward name may be a directory (exploration's `traj`)."""
+        tasks = self.make_tasks(1)
+        command = "mkdir traj; echo frame > traj/0.dump; echo done > model_devi.out;"
+        entries = [self.entry("md", command)]
+        stats = self.dispatch(
+            tasks,
+            entries,
+            backward_files=["model_devi.out", "traj"],
+        )
+        self.assertEqual(stats["md"]["tasks"], 1)
+        self.assertTrue((self.stage / tasks[0] / "traj").is_dir())
+        self.assertTrue((self.stage / tasks[0] / "traj" / "0.dump").is_file())
+
+    def test_backward_pattern_counts_as_result(self):
+        """A backward name may be a wildcard pattern (`*.lammpstrj`)."""
+        tasks = self.make_tasks(1)
+        entries = [self.entry("md", "touch 0.lammpstrj;")]
+        stats = self.dispatch(tasks, entries, backward_files=["*.lammpstrj"])
+        self.assertEqual(stats["md"]["tasks"], 1)
+        self.assertTrue((self.stage / tasks[0] / "0.lammpstrj").is_file())
+
+    def test_backward_pattern_without_match_returns_task(self):
+        """A pattern matching nothing means no results; the task returns."""
+        tasks = self.make_tasks(1)
+        entries = [self.entry("md", "touch unrelated.txt;")]
+        with self.assertRaises(RuntimeError):
+            self.dispatch(tasks, entries, max_attempts=1, backward_files=["*.nope"])
 
 
 if __name__ == "__main__":
