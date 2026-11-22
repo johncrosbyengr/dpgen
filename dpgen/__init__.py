@@ -21,6 +21,12 @@ try:
 except ImportError:
     __version__ = "unkown"
 
+# The "TorqueTolerant" batch type (dpgen/dispatcher/torque.py) registers
+# itself with dpdispatcher when its module is imported; doing it here
+# makes it work in machine.json after `import dpgen`, with nothing else
+# imported by the user.
+from dpgen.dispatcher.torque import TorqueTolerant  # noqa: F401
+
 
 def info():
     (

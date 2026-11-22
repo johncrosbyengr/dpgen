@@ -1,0 +1,544 @@
+"""Tests for the P6 TorqueTolerant scheduler class.
+
+Everything runs on this workstation: dpdispatcher's local context with
+fake ``qsub``, ``qstat`` and ``qselect`` scripts placed first on PATH,
+printing what Torque 6 prints (the packet's formats).  The fakes
+remember their calls in files under a per-test state folder, so the
+tests can count submissions and status calls.
+"""
+
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from dpdispatcher import Machine, Resources, Submission, Task
+from dpdispatcher.utils.job_status import JobStatus
+
+from dpgen.remote.decide_machine import POOL_STAGES, convert_mdata
+
+JOB_ID = "101.cluster-a"
+
+_saved_levels = {}
+
+
+def setUpModule():
+    # the machines log through dpdispatcher, which would write INFO
+    # lines (to stdout and ./dpdispatcher.log) for every job
+    for name in ("dpgen", "dpdispatcher"):
+        logger = logging.getLogger(name)
+        _saved_levels[name] = logger.level
+        logger.setLevel(logging.CRITICAL)
+
+
+def tearDownModule():
+    for name, level in _saved_levels.items():
+        logging.getLogger(name).setLevel(level)
+
+
+class FakeTorque:
+    """The fake qsub/qstat/qselect scripts and their state folder."""
+
+    QSUB = textwrap.dedent(
+        """\
+        #!/bin/sh
+        # fake qsub: behaviour comes from files in $DPTORQUE_FAKE_DIR
+        d="$DPTORQUE_FAKE_DIR"
+        n=$(cat "$d/qsub_calls" 2>/dev/null || echo 0); n=$((n+1))
+        echo "$n" > "$d/qsub_calls"
+        mode=$(cat "$d/qsub_mode" 2>/dev/null || echo ok)
+        script="$1"
+        accept() {
+            id=$(cat "$d/qnext" 2>/dev/null || echo 100); id=$((id+1))
+            echo "$id" > "$d/qnext"
+            printf '%s\\t%s\\t%s\\t%s\\n' "${id}.cluster-a" "$PWD" "$script" \\
+                "$(cat "$d/job_name" 2>/dev/null || echo myjob)" >> "$d/jobs.tsv"
+            echo "${id}.cluster-a"
+        }
+        case "$mode" in
+            ok)
+                accept ;;
+            accept_then_fail)
+                accept >/dev/null
+                echo "qsub: cannot connect to server cluster-a:15004" >&2
+                exit 1 ;;
+            accept_then_silent)
+                accept >/dev/null ;;
+            fail_then_ok)
+                fails=$(cat "$d/qsub_fail_times" 2>/dev/null || echo 1)
+                if [ "$n" -le "$fails" ]; then
+                    echo "qsub: cannot connect to server cluster-a:15004" >&2
+                    exit 1
+                fi
+                accept ;;
+            always_fail)
+                echo "qsub: cannot connect to server cluster-a:15004" >&2
+                exit 1 ;;
+            *)
+                echo "fake qsub: unknown mode $mode" >&2; exit 2 ;;
+        esac
+        """
+    )
+
+    QSTAT = textwrap.dedent(
+        """\
+        #!/bin/sh
+        # fake qstat: -l prints the Torque 6 two-header-plus-row answer,
+        # -f the key = value one with init_work_dir wrapped at 60 columns
+        d="$DPTORQUE_FAKE_DIR"
+        if [ "$1" = "-f" ]; then
+            row=$(awk -F '\\t' -v id="$2" '$1 == id' "$d/jobs.tsv" 2>/dev/null | head -1)
+            if [ -z "$row" ]; then
+                echo "qstat: Unknown Job Id Error $2" >&2
+                exit 153
+            fi
+            name=$(printf '%s' "$row" | cut -f4)
+            workdir=$(printf '%s' "$row" | cut -f2)
+            script=$(printf '%s' "$row" | cut -f3)
+            state=$(cat "$d/state" 2>/dev/null || echo R)
+            {
+                echo "Job Id: $2"
+                echo "    Job_Name = $name"
+                echo "    job_state = $state"
+                printf '    init_work_dir = %s\\n' "$(printf '%s' "$workdir" | cut -c1-60)"
+                tail=$(printf '%s' "$workdir" | cut -c61-)
+                if [ -n "$tail" ]; then printf '\\t%s\\n' "$tail"; fi
+                echo "    submit_args = -q gpu-queue $script"
+            } | tee "$d/qstat_f_last"
+            exit 0
+        fi
+        if [ "$1" = "-l" ]; then
+            n=$(cat "$d/qstat_calls" 2>/dev/null || echo 0)
+            echo $((n+1)) > "$d/qstat_calls"
+            mode=$(cat "$d/qstat_mode" 2>/dev/null || echo ok)
+            case "$mode" in
+                unknown)
+                    echo "qstat: Unknown Job Id Error $2" >&2
+                    exit 153 ;;
+                transient_then_ok)
+                    fails=$(cat "$d/qstat_fail_times" 2>/dev/null || echo 2)
+                    if [ "$n" -lt "$fails" ]; then
+                        echo "qstat: cannot connect to server cluster-a:15004, error: Connection refused" >&2
+                        exit 1
+                    fi ;;
+                always_transient)
+                    echo "qstat: cannot connect to server cluster-a:15004, error: Connection refused" >&2
+                    exit 1 ;;
+                ok) : ;;
+                *)
+                    echo "fake qstat: unknown mode $mode" >&2; exit 2 ;;
+            esac
+            state=$(cat "$d/state" 2>/dev/null || echo R)
+            echo "Job ID               Name           User         Time Use S Queue"
+            echo "---------------- ---------------- ------------ -------- - -----"
+            printf '%s  user  00:00:00  %s  gpu-queue\\n' "$2" "$state"
+            exit 0
+        fi
+        echo "fake qstat: unexpected arguments: $*" >&2
+        exit 2
+        """
+    )
+
+    QSELECT = textwrap.dedent(
+        """\
+        #!/bin/sh
+        # fake qselect: the ids of the accepted jobs, one per line
+        d="$DPTORQUE_FAKE_DIR"
+        if [ -e "$d/qselect_fail" ]; then
+            echo "qselect: operation timed out" >&2
+            exit 1
+        fi
+        if [ -f "$d/jobs.tsv" ]; then cut -f1 "$d/jobs.tsv"; fi
+        exit 0
+        """
+    )
+
+    def __init__(self, root):
+        self.bindir = root / "bin"
+        self.bindir.mkdir()
+        self.state = root / "state"
+        self.state.mkdir()
+        for name, body in (
+            ("qsub", self.QSUB),
+            ("qstat", self.QSTAT),
+            ("qselect", self.QSELECT),
+        ):
+            script = self.bindir / name
+            script.write_text(body)
+            script.chmod(0o755)
+
+    def start(self):
+        return mock.patch.dict(
+            os.environ,
+            {
+                "PATH": os.pathsep.join([str(self.bindir), os.environ["PATH"]]),
+                "DPTORQUE_FAKE_DIR": str(self.state),
+            },
+        )
+
+    def set(self, name, value):
+        (self.state / name).write_text(str(value))
+
+    def counter(self, name):
+        path = self.state / name
+        return int(path.read_text()) if path.exists() else 0
+
+    def submissions(self):
+        path = self.state / "jobs.tsv"
+        return path.read_text().splitlines() if path.exists() else []
+
+
+class TorqueTestBase(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="dpgen_torque_p6_"))
+        self.fake = FakeTorque(self.root)
+        self.env_patch = self.fake.start()
+        self.env_patch.start()
+
+    def tearDown(self):
+        self.env_patch.stop()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def make_machine(self, batch_type="TorqueTolerant"):
+        # a remote root of a realistic length: init_work_dir is then long
+        # enough that the fake qstat -f wraps it, as Torque does
+        remote_root = self.root / "remote_projects_scratch"
+        remote_root.mkdir(exist_ok=True)
+        machine = Machine.load_from_dict(
+            {
+                "batch_type": batch_type,
+                "context_type": "Local",
+                "local_root": str(self.root),
+                "remote_root": str(remote_root),
+            }
+        )
+        machine.retry_pause = 0.01  # tests never wait the real 30 s
+        return machine
+
+    def make_submission(self, machine, tag):
+        stage = self.root / f"stage_{tag}"
+        (stage / "task.000").mkdir(parents=True)
+        (stage / "task.000" / "in.txt").write_text("in\n")
+        resources = Resources.load_from_dict(
+            {
+                "number_node": 1,
+                "cpu_per_node": 4,
+                "gpu_per_node": 0,
+                "queue_name": "gpu-queue",
+                "group_size": 1,
+            }
+        )
+        task = Task(
+            command="true",
+            task_work_path="task.000",
+            forward_files=["in.txt"],
+            backward_files=["out"],
+            outlog="output.txt",
+            errlog="error.txt",
+        )
+        submission = Submission(
+            work_base=f"stage_{tag}",
+            machine=machine,
+            resources=resources,
+            task_list=[task],
+        )
+        submission.generate_jobs()
+        Path(machine.context.remote_root).mkdir(parents=True, exist_ok=True)
+        return submission
+
+    def make_job(self, machine, tag):
+        return self.make_submission(machine, tag).belonging_jobs[0]
+
+    def set_state(self, letter):
+        self.fake.set("state", letter)
+
+    def finish_tag(self, machine, job):
+        # the tag dpdispatcher's check_finish_tag looks for
+        (Path(machine.context.remote_root) / f"{job.job_hash}_job_tag_finished").touch()
+
+    def read(self, machine, name):
+        return (Path(machine.context.remote_root) / name).read_text()
+
+
+class TestRegistration(TorqueTestBase):
+    def test_loads_after_import_dpgen_only(self):
+        # acceptance: batch_type "TorqueTolerant" works after `import
+        # dpgen` alone, in a fresh interpreter
+        code = textwrap.dedent(
+            """
+            import sys
+            import dpgen  # registers the batch type, nothing else imported
+            from dpdispatcher import Machine
+            machine = Machine.load_from_dict({
+                "batch_type": "TorqueTolerant",
+                "context_type": "Local",
+                "local_root": sys.argv[1],
+                "remote_root": sys.argv[1] + "/remote",
+            })
+            assert type(machine).__name__ == "TorqueTolerant", machine
+            assert "TorqueTolerant" in Machine.subclasses_dict
+            print("loaded", type(machine).__name__)
+            """
+        )
+        tmp = tempfile.mkdtemp(prefix="dpgen_torque_p6_sub_")
+        try:
+            done = subprocess.run(
+                [sys.executable, "-c", code, tmp],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+            )
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("loaded TorqueTolerant", done.stdout)
+
+    def test_pool_entries_pass_convert_mdata(self):
+        # acceptance: a two-entry fp pool of TorqueTolerant entries
+        # passes P2's convert_mdata check
+        def entry(name, remote):
+            return {
+                "name": name,
+                "command": "vasp_std",
+                "machine": {
+                    "batch_type": "TorqueTolerant",
+                    "context_type": "Local",
+                    "remote_root": remote,
+                },
+                "resources": {
+                    "number_node": 1,
+                    "cpu_per_node": 16,
+                    "gpu_per_node": 0,
+                    "queue_name": "cpu-queue",
+                    "group_size": 1,
+                },
+            }
+
+        mdata = convert_mdata(
+            {
+                "fp": [
+                    entry("head", "/tmp/dpgen_p6_torque_a"),
+                    entry("tail", "/tmp/dpgen_p6_torque_b"),
+                ]
+            },
+            pool_stages=POOL_STAGES,
+        )
+        self.assertEqual(
+            [entry_["name"] for entry_ in mdata["dispatch_pools"]["fp"]["entries"]],
+            ["head", "tail"],
+        )
+
+    def test_retry_defaults(self):
+        # rule 6: tries and pause are class attributes with the
+        # packet's defaults, which tests override per machine
+        self.assertEqual(Machine.subclasses_dict["TorqueTolerant"].retry_attempts, 3)
+        self.assertEqual(Machine.subclasses_dict["TorqueTolerant"].retry_pause, 30.0)
+
+
+class TestStates(TorqueTestBase):
+    """One test per state letter; Q H R C E compared with dpdispatcher's
+    Torque on the same fake output, W T S required to be waiting.
+    """
+
+    def statuses_of_both(self, letter):
+        self.set_state(letter)
+        got = {}
+        for batch_type, tag in (("Torque", "plain"), ("TorqueTolerant", "tolerant")):
+            machine = self.make_machine(batch_type)
+            job = self.make_job(machine, tag)
+            job.job_id = JOB_ID
+            if letter in ("C", "E"):
+                self.finish_tag(machine, job)
+            got[batch_type] = machine.check_status(job)
+        return got
+
+    def assertSameAsTorque(self, letter):
+        got = self.statuses_of_both(letter)
+        self.assertEqual(got["TorqueTolerant"], got["Torque"], f"{letter}: {got}")
+        return got
+
+    def test_state_Q_matches_dpdispatcher(self):
+        got = self.assertSameAsTorque("Q")
+        self.assertEqual(got["Torque"], JobStatus.waiting)
+
+    def test_state_H_matches_dpdispatcher(self):
+        got = self.assertSameAsTorque("H")
+        self.assertEqual(got["Torque"], JobStatus.waiting)
+
+    def test_state_R_matches_dpdispatcher(self):
+        got = self.assertSameAsTorque("R")
+        self.assertEqual(got["Torque"], JobStatus.running)
+
+    def test_state_C_matches_dpdispatcher(self):
+        got = self.assertSameAsTorque("C")
+        self.assertEqual(got["Torque"], JobStatus.finished)
+
+    def test_state_E_matches_dpdispatcher(self):
+        got = self.assertSameAsTorque("E")
+        self.assertEqual(got["Torque"], JobStatus.finished)
+
+    def test_state_W_is_waiting(self):
+        self.assertEqual(
+            self.statuses_of_both("W")["TorqueTolerant"], JobStatus.waiting
+        )
+
+    def test_state_T_is_waiting(self):
+        self.assertEqual(
+            self.statuses_of_both("T")["TorqueTolerant"], JobStatus.waiting
+        )
+
+    def test_state_S_is_waiting(self):
+        self.assertEqual(
+            self.statuses_of_both("S")["TorqueTolerant"], JobStatus.waiting
+        )
+
+    def test_other_letters_stay_unknown(self):
+        # "any other letter stays unknown, as now": the inherited
+        # parser answers, unchanged
+        self.assertEqual(
+            self.statuses_of_both("Z")["TorqueTolerant"], JobStatus.unknown
+        )
+
+
+class TestStatusRetry(TorqueTestBase):
+    def test_transient_error_then_works(self):
+        # acceptance: fails twice transiently, then works
+        self.fake.set("qstat_mode", "transient_then_ok")
+        self.fake.set("qstat_fail_times", 2)
+        machine = self.make_machine()
+        job = self.make_job(machine, "poll")
+        job.job_id = JOB_ID
+        self.assertEqual(machine.check_status(job), JobStatus.running)
+        self.assertEqual(self.fake.counter("qstat_calls"), 3)
+
+    def test_always_transient_raises_after_the_tries(self):
+        self.fake.set("qstat_mode", "always_transient")
+        machine = self.make_machine()
+        job = self.make_job(machine, "dark")
+        job.job_id = JOB_ID
+        with self.assertRaises(RuntimeError) as ctx:
+            machine.check_status(job)
+        message = str(ctx.exception)
+        self.assertIn("cannot connect to server", message)
+        self.assertIn("qstat -l " + JOB_ID, message)
+        self.assertEqual(self.fake.counter("qstat_calls"), machine.retry_attempts)
+
+    def test_unknown_job_id_is_not_retried(self):
+        self.fake.set("qstat_mode", "unknown")
+        machine = self.make_machine()
+        job = self.make_job(machine, "gone")
+        job.job_id = JOB_ID
+        self.assertEqual(machine.check_status(job), JobStatus.terminated)
+        self.assertEqual(self.fake.counter("qstat_calls"), 1)
+
+
+class TestSubmitIdempotent(TorqueTestBase):
+    def submit(self, machine, job):
+        return machine.do_submit(job)
+
+    def test_plain_success(self):
+        machine = self.make_machine()
+        job = self.make_job(machine, "ok")
+        job_id = self.submit(machine, job)
+        self.assertEqual(job_id, JOB_ID)
+        self.assertEqual(self.fake.counter("qsub_calls"), 1)
+        self.assertEqual(len(self.fake.submissions()), 1)
+        self.assertEqual(self.read(machine, f"{job.job_hash}_job_id"), job_id)
+
+    def test_accepted_job_is_not_submitted_twice(self):
+        # acceptance: qsub records the job, then fails; the job is found
+        # through qselect/qstat -f and its id used, qsub never runs again
+        self.fake.set("qsub_mode", "accept_then_fail")
+        machine = self.make_machine()
+        job = self.make_job(machine, "accepted")
+        job_id = self.submit(machine, job)
+        self.assertEqual(job_id, JOB_ID)
+        self.assertEqual(self.fake.counter("qsub_calls"), 1)
+        self.assertEqual(len(self.fake.submissions()), 1)
+        self.assertEqual(self.read(machine, f"{job.job_hash}_job_id"), job_id)
+        # the fake wrapped init_work_dir across two lines, as Torque
+        # does, and the join still matched
+        wrapped = (self.fake.state / "qstat_f_last").read_text()
+        self.assertIn("\n\t", wrapped)
+
+    def test_unreadable_output_reuses_the_accepted_job(self):
+        # "when qsub fails, or its output cannot be read"
+        self.fake.set("qsub_mode", "accept_then_silent")
+        machine = self.make_machine()
+        job = self.make_job(machine, "silent")
+        job_id = self.submit(machine, job)
+        self.assertEqual(job_id, JOB_ID)
+        self.assertEqual(self.fake.counter("qsub_calls"), 1)
+
+    def test_failed_then_working_submits_once(self):
+        # acceptance: qsub fails without accepting, then works
+        self.fake.set("qsub_mode", "fail_then_ok")
+        self.fake.set("qsub_fail_times", 1)
+        machine = self.make_machine()
+        job = self.make_job(machine, "retry")
+        job_id = self.submit(machine, job)
+        self.assertEqual(job_id, JOB_ID)
+        self.assertEqual(self.fake.counter("qsub_calls"), 2)
+        self.assertEqual(len(self.fake.submissions()), 1)
+        self.assertEqual(self.read(machine, f"{job.job_hash}_job_id"), job_id)
+
+    def test_same_job_name_elsewhere_is_not_mistaken(self):
+        # acceptance: another submission's job in the same queue with
+        # the same Job_Name (and even the same script name, but run
+        # from another folder) must not be taken for this one
+        self.fake.set("qsub_mode", "accept_then_fail")
+        machine = self.make_machine()
+        job = self.make_job(machine, "name")
+        decoy_dir = self.root / "elsewhere_in_the_queue"
+        with (self.fake.state / "jobs.tsv").open("a") as fp:
+            fp.write(f"999.cluster-a\t{decoy_dir}\t{job.script_file_name}\tmyjob\n")
+        job_id = self.submit(machine, job)
+        self.assertEqual(job_id, JOB_ID)
+        self.assertEqual(self.fake.counter("qsub_calls"), 1)
+
+    def test_queue_check_failure_raises_both_errors(self):
+        # rule 4: when the accepted-job check itself fails, nothing is
+        # submitted again and both errors are raised
+        self.fake.set("qsub_mode", "accept_then_fail")
+        (self.fake.state / "qselect_fail").touch()
+        machine = self.make_machine()
+        job = self.make_job(machine, "both")
+        with self.assertRaises(RuntimeError) as ctx:
+            self.submit(machine, job)
+        message = str(ctx.exception)
+        self.assertIn("qsub: cannot connect to server", message)
+        self.assertIn("qselect: operation timed out", message)
+        self.assertIn("not submitting again", message)
+        self.assertEqual(self.fake.counter("qsub_calls"), 1)
+
+
+class TestScriptIdentical(TorqueTestBase):
+    def test_script_matches_dpdispatcher_torque(self):
+        # acceptance: same job, same resources -> the very script
+        # dpdispatcher's Torque generates (hash strings normalized:
+        # the two machines serialize differently, so their hashes do)
+        scripts, headers = {}, {}
+        for batch_type, tag in (("Torque", "plain"), ("TorqueTolerant", "tolerant")):
+            machine = self.make_machine(batch_type)
+            job = self.make_job(machine, tag)
+            scripts[batch_type] = machine.gen_script(job)
+            headers[batch_type] = machine.gen_script_header(job)
+        self.assertEqual(headers["Torque"], headers["TorqueTolerant"])
+
+        def normalize(text):
+            return re.sub(r"[0-9a-f]{32,}", "HASH", text)
+
+        self.assertEqual(
+            normalize(scripts["Torque"]), normalize(scripts["TorqueTolerant"])
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
