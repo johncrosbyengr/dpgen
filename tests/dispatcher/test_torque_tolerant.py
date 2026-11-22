@@ -604,8 +604,7 @@ class TestAcceptedJobFolder(TorqueTestBase):
         with (self.fake.state / "jobs.tsv").open("a") as fp:
             for n, folder in enumerate(("first_other_batch", "second_other_batch")):
                 fp.write(
-                    f"9{n}.cluster-a\t{bound}/{folder}\t"
-                    f"{job.script_file_name}\tmyjob\n"
+                    f"9{n}.cluster-a\t{bound}/{folder}\t{job.script_file_name}\tmyjob\n"
                 )
         original = machine.context.block_call
         calls = []
