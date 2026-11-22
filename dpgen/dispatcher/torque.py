@@ -170,6 +170,16 @@ class TorqueTolerant(Torque):
             )
         raise RuntimeError(error)
 
+    def find_accepted_job(self, script_file_name):
+        """The id of this job in the queue, or None if it is not there.
+
+        The pool's restart asks this for a job that has no recorded id,
+        so a job accepted just before dpgen stopped is adopted instead of
+        submitted again.  Raises when the queue cannot be read; see
+        :meth:`_find_accepted_job`.
+        """
+        return self._find_accepted_job(script_file_name)
+
     def _find_accepted_job(self, script_file_name):
         """The id of this job in the queue, or None if it is not there.
 

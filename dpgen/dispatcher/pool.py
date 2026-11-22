@@ -1039,29 +1039,50 @@ class _PoolDispatcher:
         first run is still going.  Reading the IDs the entry still
         remembers closes that window.  A failed probe is never fatal:
         the batch then flows on exactly as it did before this method.
+
+        A kill can also fall between the scheduler accepting a job and
+        the <job_hash>_job_id write.  No file names that job, but a batch
+        type that can look a job up in its queue (`find_accepted_job`,
+        as TorqueTolerant does) still finds it, and the job is adopted
+        instead of submitted again.  When that lookup fails, it raises:
+        not knowing whether the job exists must not lead to a second
+        submission, so the reopen is deferred to the entry's next pause.
         """
         try:
-            context = self.entries[batch.entry_index].machine.context
+            entry = self.entries[batch.entry_index]
+            context = entry.machine.context
         except Exception:
             return
+        find_accepted_job = getattr(entry.machine, "find_accepted_job", None)
         for job in batch.submission.belonging_jobs:
             try:
                 if str(job.job_id).strip():
                     continue
                 name = f"{job.job_hash}_job_id"
-                if not context.check_file_exists(name):
-                    continue
-                job_id = context.read_file(name).strip()
-                if not job_id:
-                    continue
-                job.job_id = job_id
-                dlog.info(
-                    f"{self.stage}: batch {batch.label} on entry "
-                    f"'{self.entries[batch.entry_index].name}' adopted job id "
-                    f"{job_id} for job {job.job_hash}"
-                )
+                if context.check_file_exists(name):
+                    job_id = context.read_file(name).strip()
+                    if job_id:
+                        job.job_id = job_id
+                        dlog.info(
+                            f"{self.stage}: batch {batch.label} on entry "
+                            f"'{entry.name}' adopted job id "
+                            f"{job_id} for job {job.job_hash}"
+                        )
+                        continue
             except Exception as e:
                 dlog.debug(f"{self.stage}: job id probe for {job.job_hash} failed: {e}")
+            if find_accepted_job is None:
+                continue
+            job_id = find_accepted_job(job.script_file_name)
+            if job_id is None:
+                continue
+            job.job_id = str(job_id)
+            dlog.warning(
+                f"{self.stage}: batch {batch.label} on entry '{entry.name}': "
+                f"job {job.job_hash} was accepted by the queue as {job_id} "
+                "before the last run stopped; adopting it instead of "
+                "submitting it again"
+            )
 
     def _lose_batch(self, rec: dict, reason: str) -> None:
         """Rebuild failed: the batch's jobs stay untouched on that machine
