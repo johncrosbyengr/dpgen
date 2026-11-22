@@ -11,6 +11,7 @@ task, so a test sees directly whether anything was submitted again.
 import json
 import logging
 import multiprocessing
+import os
 import shutil
 import tempfile
 import time
@@ -405,6 +406,56 @@ class PoolRestartTest(unittest.TestCase):
                 if run_to_end:
                     self.dispatch(tasks, entries, stage=stage)
                     self.assert_all_finished(tasks, stage=stage)
+
+    def _crash_after_submit(self, tasks, entries, stage):
+        """Run the stage and end the process the instant the batch's
+        submit calls return: the jobs sit at the scheduler, but neither
+        dpdispatcher's JSON nor the record names their IDs yet - the
+        crash window of a kill there, held open in one deterministic spot.
+        """
+        from dpdispatcher.submission import Submission
+
+        original = Submission.handle_unexpected_submission_state
+
+        def crash_after_submit(submission, *args, **kwargs):
+            original(submission, *args, **kwargs)
+            os._exit(0)
+
+        Submission.handle_unexpected_submission_state = crash_after_submit
+        try:
+            self.dispatch(tasks, entries, stage=stage)
+        except Exception:  # pragma: no cover - the exit above wins
+            pass
+
+    def test_kill_between_submit_and_record_runs_the_task_once(self):
+        """The gap between the scheduler taking a job and any local file
+        naming its ID: a crash there reattaches through the IDs the entry
+        still remembers and never submits the task a second time.
+        """
+        tasks = self.make_tasks(1)
+        entries = [self.entry("slow", self.counting_command(sleep=1.0))]
+
+        context = multiprocessing.get_context("fork")
+        child = context.Process(
+            target=self._crash_after_submit, args=(tasks, entries, self.stage)
+        )
+        child.start()
+        # the submit returns before the job script itself begins: wait
+        # for the run to show, then for the child to have ended
+        deadline = time.time() + 30
+        while self.run_count(tasks[0]) == 0 and time.time() < deadline:
+            time.sleep(0.05)
+        child.join(timeout=30)
+        self.assertEqual(child.exitcode, 0)
+        self.assertEqual(self.run_count(tasks[0]), 1)
+        # the proof of the window: the record knows the batch, its job
+        # IDs are in no local file dpdispatcher could recover
+        record = self.read_record()
+        self.assertEqual(record["in_flight"][0]["job_ids"], [])
+
+        self.dispatch(tasks, entries)
+        self.assert_all_finished(tasks)
+        self.assertEqual(self.run_count(tasks[0]), 1)
 
     # ---------------------------------------------------- changed tasks
 

@@ -997,6 +997,7 @@ class _PoolDispatcher:
         try:
             self._bind(batch)
             batch.submission.try_recover_from_json()
+            self._adopt_job_ids(batch)
             batch.submission.update_submission_state()
             if not batch.submission.check_all_finished():
                 # an earlier run may have died before submitting this
@@ -1025,6 +1026,42 @@ class _PoolDispatcher:
         inflight.append(batch)
         busy.add(entry.index)
         return "ok"
+
+    def _adopt_job_ids(self, batch) -> None:
+        """Take over job IDs that a kill between submitting and recording lost.
+
+        dpdispatcher writes a batch's <hash>.json only after its last job
+        is submitted (P3a-fix1), while every batch type also writes each
+        job's <job_hash>_job_id the moment the scheduler accepts it.  A
+        kill in that short window leaves live jobs no local file names:
+        the recovered submission shows them unsubmitted and the handler
+        would submit them anew - the same task running twice while its
+        first run is still going.  Reading the IDs the entry still
+        remembers closes that window.  A failed probe is never fatal:
+        the batch then flows on exactly as it did before this method.
+        """
+        try:
+            context = self.entries[batch.entry_index].machine.context
+        except Exception:
+            return
+        for job in batch.submission.belonging_jobs:
+            try:
+                if str(job.job_id).strip():
+                    continue
+                name = f"{job.job_hash}_job_id"
+                if not context.check_file_exists(name):
+                    continue
+                job_id = context.read_file(name).strip()
+                if not job_id:
+                    continue
+                job.job_id = job_id
+                dlog.info(
+                    f"{self.stage}: batch {batch.label} on entry "
+                    f"'{self.entries[batch.entry_index].name}' adopted job id "
+                    f"{job_id} for job {job.job_hash}"
+                )
+            except Exception as e:
+                dlog.debug(f"{self.stage}: job id probe for {job.job_hash} failed: {e}")
 
     def _lose_batch(self, rec: dict, reason: str) -> None:
         """Rebuild failed: the batch's jobs stay untouched on that machine

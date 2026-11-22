@@ -36,6 +36,7 @@ from packaging.version import Version
 from dpgen import ROOT_PATH, SHORT_CMD, dlog
 from dpgen.auto_test.lib.vasp import make_kspacing_kpoints
 from dpgen.dispatcher.Dispatcher import make_submission
+from dpgen.dispatcher.pool import run_stage_on_pool
 from dpgen.generator.lib.abacus_scf import (
     get_abacus_input_parameters,
     get_abacus_STRU,
@@ -5153,6 +5154,75 @@ def _pwmat_check_fin(ii):
     return True
 
 
+def _wrap_amber_diff_command(fp_command, jdata):
+    """The fp command of the amber/diff style, wrapped to run one task's
+    low- and high-level AMBER jobs and their `dpamber corr`.  The
+    single-machine path wraps the stage's `fp_command` with it; the pool
+    path wraps every entry's command, in a copy of the pool (P7a).
+    """
+    # firstly get sys_idx
+    return (
+        (
+            "TASK=$(basename $(pwd)) && "
+            "SYS1=${TASK:5:3} && "
+            "SYS=$((10#$SYS1)) && "
+            'QM_REGION=$(awk "NR==$SYS+1" ../qm_region) &&'
+        )
+        + fp_command
+        + (
+            " -O -p ../qmmm$SYS.parm7 -c ../init$SYS.rst7 -i ../low_level$SYS.mdin -o low_level.mdout -r low_level.rst7 "
+            "-x low_level.nc -y rc.nc -frc low_level.mdfrc -inf low_level.mdinfo && "
+        )
+        + fp_command
+        + (
+            " -O -p ../qmmm$SYS.parm7 -c ../init$SYS.rst7 -i ../high_level$SYS.mdin -o high_level.mdout -r high_level.rst7 "
+            "-x high_level.nc -y rc.nc -frc high_level.mdfrc -inf high_level.mdinfo && "
+        )
+        + (
+            'dpamber corr --cutoff {:f} --parm7_file ../qmmm$SYS.parm7 --nc rc.nc --hl high_level --ll low_level --qm_region "$QM_REGION"'
+        ).format(jdata["cutoff"])
+    )
+
+
+def _check_fp_pool_stage_wide(pool):
+    """Stop unless every entry of an fp pool agrees on the settings that
+    hold for the whole stage (P7a rule 3): the user file lists and the
+    cvasp resource.  `make_fp` placed the files with the first entry's
+    values and the pool dispatcher uses one file list for the stage, so
+    entries that differ would run with files never staged.  An absent
+    key counts as [] (a file list) or False (cvasp).
+    """
+    entries = pool["entries"]
+    stage_wide = (
+        ("user_forward_files", lambda entry: entry.get("user_forward_files", [])),
+        ("user_backward_files", lambda entry: entry.get("user_backward_files", [])),
+        ("cvasp", lambda entry: entry["resources"].get("cvasp", False)),
+    )
+    for name, value_of in stage_wide:
+        values = [value_of(entry) for entry in entries]
+        if any(value != values[0] for value in values[1:]):
+            listed = ", ".join(
+                f"entry '{entry['name']}' has {value!r}"
+                for entry, value in zip(entries, values, strict=True)
+            )
+            raise ValueError(
+                "the entries of the fp pool disagree on the stage-wide "
+                f"setting '{name}' ({listed})"
+            )
+
+
+def _fp_task_check(check_fin, stage_dir):
+    """The fp style's `check_fin` as the pool dispatcher's `task_check`
+    (P7a rule 4): called with a task name relative to the stage folder,
+    it checks that task's folder.  A style without a completeness check
+    (amber/diff, custom) gives None: a succeeded job and its backward
+    files are then the whole check, as on the single-machine path.
+    """
+    if check_fin is None:
+        return None
+    return lambda task: check_fin(os.path.join(stage_dir, task))
+
+
 def run_fp_inner(
     iter_index,
     jdata,
@@ -5177,29 +5247,51 @@ def run_fp_inner(
         return
 
     fp_style = jdata["fp_style"]
-    if fp_style == "amber/diff":
-        # firstly get sys_idx
-        fp_command = (
-            (
-                "TASK=$(basename $(pwd)) && "
-                "SYS1=${TASK:5:3} && "
-                "SYS=$((10#$SYS1)) && "
-                'QM_REGION=$(awk "NR==$SYS+1" ../qm_region) &&'
-            )
-            + fp_command
-            + (
-                " -O -p ../qmmm$SYS.parm7 -c ../init$SYS.rst7 -i ../low_level$SYS.mdin -o low_level.mdout -r low_level.rst7 "
-                "-x low_level.nc -y rc.nc -frc low_level.mdfrc -inf low_level.mdinfo && "
-            )
-            + fp_command
-            + (
-                " -O -p ../qmmm$SYS.parm7 -c ../init$SYS.rst7 -i ../high_level$SYS.mdin -o high_level.mdout -r high_level.rst7 "
-                "-x high_level.nc -y rc.nc -frc high_level.mdfrc -inf high_level.mdinfo && "
-            )
-            + (
-                'dpamber corr --cutoff {:f} --parm7_file ../qmmm$SYS.parm7 --nc rc.nc --hl high_level --ll low_level --qm_region "$QM_REGION"'
-            ).format(jdata["cutoff"])
+
+    fp_pool = mdata.get("dispatch_pools", {}).get("fp")
+    if fp_pool is not None:
+        # P7a: the stage runs on a pool of machines through the dispatcher
+        # of P3a..P6, with this stage's file lists, logs and completeness
+        # check.  The stage-wide settings are checked before anything is
+        # submitted, and the amber/diff wrapping happens in a copy of the
+        # pool: mdata and the stored pool are never changed.
+        _check_fp_pool_stage_wide(fp_pool)
+        if fp_style == "amber/diff":
+            fp_pool = {
+                **fp_pool,
+                "entries": [
+                    {
+                        **entry,
+                        "command": _wrap_amber_diff_command(entry["command"], jdata),
+                    }
+                    for entry in fp_pool["entries"]
+                ],
+            }
+        forward_files += [
+            os.path.basename(file)
+            for file in fp_pool["entries"][0].get("user_forward_files", [])
+        ]
+        backward_files += fp_pool["entries"][0].get("user_backward_files", [])
+
+        ### Submit jobs
+        check_api_version(mdata)
+
+        run_stage_on_pool(
+            "fp",
+            [os.path.basename(ii) for ii in fp_tasks],
+            fp_pool,
+            work_path,
+            forward_common_files=forward_common_files,
+            forward_files=forward_files,
+            backward_files=backward_files,
+            outlog=log_file,
+            errlog=log_file,
+            task_check=_fp_task_check(check_fin, os.path.abspath(work_path)),
         )
+        return
+
+    if fp_style == "amber/diff":
+        fp_command = _wrap_amber_diff_command(fp_command, jdata)
 
     fp_run_tasks = fp_tasks
     # for ii in fp_tasks :
