@@ -18,6 +18,7 @@ Importing this module registers the class with dpdispatcher, which makes
 that import, so ``import dpgen`` is enough.
 """
 
+import posixpath
 import shlex
 import time
 
@@ -176,13 +177,15 @@ class TorqueTolerant(Torque):
         lists the user's job ids and `qstat -f <id>` prints each job's
         attributes.  A job belongs to this submission when its
         init_work_dir - the folder its qsub ran in, which is the
-        batch's remote folder - equals this machine's remote root, and
-        its submit_args - the qsub arguments, ending with the script
-        file name - end with this job's script file name.  Job_Name is
-        not part of the rule: names are not unique.  An id that leaves
-        the queue between the two commands is passed over; a failing
-        qselect is raised, because not knowing whether the job exists
-        must never lead to a second qsub.
+        batch's remote folder - is this machine's remote root, and its
+        submit_args - the qsub arguments, ending with the script file
+        name - end with this job's script file name.  Torque records
+        the folder as the server saw it, so the two are compared as
+        paths (see :meth:`_same_folder`) rather than as strings.
+        Job_Name is not part of the rule: names are not unique.  An id
+        that leaves the queue between the two commands is passed over;
+        a failing qselect is raised, because not knowing whether the
+        job exists must never lead to a second qsub.
         """
         command = "qselect -u $(whoami)"
         ret, stdin, stdout, stderr = self.context.block_call(command)
@@ -192,7 +195,9 @@ class TorqueTolerant(Torque):
                 f"erro info: {stderr.read().decode('utf-8')} return code {ret}"
             )
         remote_root = self.context.remote_root
-        for job_id in stdout.read().decode("utf-8").split():
+        job_ids = stdout.read().decode("utf-8").split()
+        physical_root = self._physical_remote_root()
+        for job_id in job_ids:
             ret, stdin, stdout, stderr = self.context.block_call(
                 "qstat -f " + str(job_id)
             )
@@ -200,11 +205,46 @@ class TorqueTolerant(Torque):
                 stderr.read()
                 continue
             fields = self._parse_qstat_f(stdout.read().decode("utf-8"))
-            if fields.get("init_work_dir") == remote_root and fields.get(
-                "submit_args", ""
-            ).endswith(script_file_name):
+            if self._same_folder(
+                fields.get("init_work_dir", ""), remote_root, physical_root
+            ) and fields.get("submit_args", "").endswith(script_file_name):
                 return str(job_id)
         return None
+
+    def _physical_remote_root(self):
+        """The remote root with its symlinks resolved, or None.
+
+        Asked once per check of the queue, on the remote side: `cd
+        <remote_root> && pwd -P`.  When that command fails there is
+        nothing to compare against, and the check goes on with the plain
+        path comparison; it is not an error and nothing is raised.
+        """
+        command = f"cd {shlex.quote(self.context.remote_root)} && pwd -P"
+        ret, stdin, stdout, stderr = self.context.block_call(command)
+        if ret != 0:
+            stderr.read()
+            return None
+        return stdout.read().decode("utf-8").rstrip("\n") or None
+
+    @staticmethod
+    def _same_folder(init_work_dir, remote_root, physical_root):
+        """Whether a reported init_work_dir is the batch's remote folder.
+
+        Torque stores the folder qsub ran in as the server saw it, so a
+        remote root that goes through a symlink (a home or scratch
+        folder linking elsewhere) or differs only by a trailing or
+        doubled `/` is the same folder.  So both sides are normalized,
+        and the physical path of the remote root, when known, counts as
+        a match too.
+        """
+        if not init_work_dir:
+            return False
+        reported = posixpath.normpath(init_work_dir)
+        if reported == posixpath.normpath(remote_root):
+            return True
+        if physical_root is None:
+            return False
+        return reported == posixpath.normpath(physical_root)
 
     @staticmethod
     def _parse_qstat_f(output):

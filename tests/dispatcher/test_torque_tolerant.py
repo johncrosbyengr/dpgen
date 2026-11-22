@@ -7,6 +7,7 @@ remember their calls in files under a per-test state folder, so the
 tests can count submissions and status calls.
 """
 
+import io
 import logging
 import os
 import re
@@ -22,6 +23,7 @@ from unittest import mock
 from dpdispatcher import Machine, Resources, Submission, Task
 from dpdispatcher.utils.job_status import JobStatus
 
+from dpgen.dispatcher.torque import TorqueTolerant
 from dpgen.remote.decide_machine import POOL_STAGES, convert_mdata
 
 JOB_ID = "101.cluster-a"
@@ -58,7 +60,7 @@ class FakeTorque:
         accept() {
             id=$(cat "$d/qnext" 2>/dev/null || echo 100); id=$((id+1))
             echo "$id" > "$d/qnext"
-            printf '%s\\t%s\\t%s\\t%s\\n' "${id}.cluster-a" "$PWD" "$script" \\
+            printf '%s\\t%s\\t%s\\t%s\\n' "${id}.cluster-a" "${1:-$PWD}" "$script" \\
                 "$(cat "$d/job_name" 2>/dev/null || echo myjob)" >> "$d/jobs.tsv"
             echo "${id}.cluster-a"
         }
@@ -67,6 +69,13 @@ class FakeTorque:
                 accept ;;
             accept_then_fail)
                 accept >/dev/null
+                echo "qsub: cannot connect to server cluster-a:15004" >&2
+                exit 1 ;;
+            accept_then_fail_physical)
+                # as accept_then_fail, but the job carries the physical
+                # path of the folder, the way a server records a remote
+                # root that goes through a symlink (P6-fix1)
+                accept "$(pwd -P)" >/dev/null
                 echo "qsub: cannot connect to server cluster-a:15004" >&2
                 exit 1 ;;
             accept_then_silent)
@@ -206,10 +215,12 @@ class TorqueTestBase(unittest.TestCase):
         self.env_patch.stop()
         shutil.rmtree(self.root, ignore_errors=True)
 
-    def make_machine(self, batch_type="TorqueTolerant"):
+    def make_machine(self, batch_type="TorqueTolerant", remote_root=None):
         # a remote root of a realistic length: init_work_dir is then long
         # enough that the fake qstat -f wraps it, as Torque does
-        remote_root = self.root / "remote_projects_scratch"
+        if remote_root is None:
+            remote_root = self.root / "remote_projects_scratch"
+        remote_root = Path(remote_root)
         remote_root.mkdir(exist_ok=True)
         machine = Machine.load_from_dict(
             {
@@ -517,6 +528,125 @@ class TestSubmitIdempotent(TorqueTestBase):
         self.assertIn("qselect: operation timed out", message)
         self.assertIn("not submitting again", message)
         self.assertEqual(self.fake.counter("qsub_calls"), 1)
+
+
+class TestAcceptedJobFolder(TorqueTestBase):
+    """P6-fix1: the queue check matches the accepted job's folder as a
+    path, because Torque records the folder qsub ran in as the server
+    saw it: through a symlink, and without the slashes a configured
+    remote root may have.  A mismatch there must not spend a second
+    qsub.
+    """
+
+    def test_physical_path_of_a_symlinked_remote_root_is_matched(self):
+        # acceptance: the job's init_work_dir is the physical path of a
+        # remote root that is a symlink -> the job is found and qsub is
+        # not run a second time
+        target = self.root / "remote_physical"
+        target.mkdir()
+        link = self.root / "scratch_symlink"
+        link.symlink_to(target, target_is_directory=True)
+        self.fake.set("qsub_mode", "accept_then_fail_physical")
+        machine = self.make_machine(remote_root=link)
+        job = self.make_job(machine, "symlink")
+        # the setup is what it should be: two spellings of one folder
+        self.assertNotEqual(
+            machine.context.remote_root, machine._physical_remote_root()
+        )
+        job_id = machine.do_submit(job)
+        self.assertEqual(job_id, JOB_ID)
+        self.assertEqual(self.fake.counter("qsub_calls"), 1)
+        self.assertEqual(len(self.fake.submissions()), 1)
+        self.assertEqual(self.read(machine, f"{job.job_hash}_job_id"), job_id)
+
+    def test_trailing_slash_in_the_remote_root_still_matches(self):
+        # acceptance: a remote root written with a trailing "/" names
+        # the same folder.  qsub's $PWD has no trailing slash, and the
+        # string is kept as given by an ssh context; the local context
+        # normalizes it away at load time, so it is set here directly
+        self.fake.set("qsub_mode", "accept_then_fail")
+        machine = self.make_machine()
+        job = self.make_job(machine, "slash")
+        machine.context.remote_root = machine.context.remote_root + "/"
+        job_id = machine.do_submit(job)
+        self.assertEqual(job_id, JOB_ID)
+        self.assertEqual(self.fake.counter("qsub_calls"), 1)
+        self.assertEqual(len(self.fake.submissions()), 1)
+
+    def test_a_doubled_slash_elsewhere_is_still_not_matched(self):
+        # a path comparison does not make another folder match: the
+        # queue holds only the same script run from another batch
+        # folder, however it is spelled
+        self.fake.set("qsub_mode", "always_fail")
+        machine = self.make_machine()
+        job = self.make_job(machine, "other")
+        other = str(Path(machine.context.remote_root).parent / "other_batch") + "//"
+        with (self.fake.state / "jobs.tsv").open("a") as fp:
+            fp.write(f"999.cluster-a\t{other}\t{job.script_file_name}\tmyjob\n")
+        with self.assertRaises(RuntimeError) as ctx:
+            machine.do_submit(job)
+        self.assertIn("qsub: cannot connect to server", str(ctx.exception))
+        self.assertEqual(self.fake.counter("qsub_calls"), machine.retry_attempts)
+        # the decoy is still the only queue entry and no id was taken
+        self.assertEqual(len(self.fake.submissions()), 1)
+        bound = Path(machine.context.remote_root)
+        self.assertFalse((bound / f"{job.job_hash}_job_id").exists())
+
+    def test_failing_physical_path_keeps_the_plain_comparison(self):
+        # rule 2: `cd <remote_root> && pwd -P` failing is passed over,
+        # not raised, the normalized comparison still finds the job, and
+        # the path is asked for once per check, not once per candidate
+        self.fake.set("qsub_mode", "accept_then_fail")
+        machine = self.make_machine()
+        job = self.make_job(machine, "nopwd")
+        machine.context.remote_root = machine.context.remote_root + "/"
+        bound = str(Path(machine.context.remote_root).parent)
+        with (self.fake.state / "jobs.tsv").open("a") as fp:
+            for n, folder in enumerate(("first_other_batch", "second_other_batch")):
+                fp.write(
+                    f"9{n}.cluster-a\t{bound}/{folder}\t"
+                    f"{job.script_file_name}\tmyjob\n"
+                )
+        original = machine.context.block_call
+        calls = []
+
+        def block_call(command):
+            if command.endswith("&& pwd -P"):
+                calls.append(command)
+                return 1, None, io.BytesIO(b""), io.BytesIO(b"pwd: no can do")
+            return original(command)
+
+        with mock.patch.object(machine.context, "block_call", block_call):
+            self.assertIsNone(machine._physical_remote_root())
+            calls.clear()
+            job_id = machine.do_submit(job)
+        self.assertEqual(job_id, JOB_ID)
+        self.assertEqual(self.fake.counter("qsub_calls"), 1)
+        # three candidate jobs, one lookup of the physical path
+        self.assertEqual(len(calls), 1)
+
+    def test_same_folder_compares_paths(self):
+        # the rule on its own: spellings of one folder match, the
+        # physical path counts, another folder does not, and a job
+        # whose init_work_dir qstat -f did not report matches nothing
+        cases = (
+            ("/scratch/user/run", "/scratch/user/run", None, True),
+            ("/scratch/user/run/", "/scratch/user/run", None, True),
+            ("/scratch/user/run", "/scratch/user//run", None, True),
+            ("/scratch/user/run/./", "/scratch/user/../user/run", None, True),
+            ("/scratch/user/run/task", "/scratch/user/run", None, False),
+            ("/elsewhere/run", "/scratch/user/run", None, False),
+            ("", "/scratch/user/run", None, False),
+            ("/physical/run", "/symlinked/run", "/physical/run", True),
+            ("/physical/run", "/symlinked/run", None, False),
+            ("/other/run", "/symlinked/run", "/physical/run", False),
+        )
+        for reported, configured, physical, expected in cases:
+            with self.subTest(reported=reported, configured=configured):
+                self.assertIs(
+                    TorqueTolerant._same_folder(reported, configured, physical),
+                    expected,
+                )
 
 
 class TestScriptIdentical(TorqueTestBase):
