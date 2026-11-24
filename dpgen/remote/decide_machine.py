@@ -10,7 +10,7 @@ from dpgen import dlog
 # list of two or more machine entries; only `dpgen run` enables them.  In
 # every other command, and by default, a pool is a warning and the first
 # entry (today's behaviour).
-POOL_STAGES = ("fp", "model_devi")
+POOL_STAGES = ("fp",)
 
 # Keys of one pool entry: today's stage format plus the pool options.
 _ENTRY_BASE_FIELDS = (

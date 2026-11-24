@@ -23,15 +23,6 @@ INTERVAL = 0.05
 RESULT = "result.out"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REPO_POSCAR = REPO_ROOT / "tests" / "auto_test" / "confs" / "hp-Li" / "POSCAR"
-REPO_CONF_LMP = (
-    REPO_ROOT
-    / "tests"
-    / "auto_test"
-    / "output"
-    / "gamma_00"
-    / "task.000000"
-    / "conf.lmp"
-)
 
 _saved_levels = {}
 
@@ -411,17 +402,13 @@ class PoolRoutingTest(unittest.TestCase):
 
     def test_sys_index_and_natoms_from_repo_files(self):
         """The system index comes from the folder name, the atom count
-        from dpdata's readers: the repository's own POSCAR and conf.lmp.
+        from dpdata's readers: the repository's own POSCAR.
         """
         stage = self.root / "stage_repo"
         task = "task.003.000012"
         (stage / task).mkdir(parents=True)
         shutil.copy(REPO_POSCAR, stage / task / "POSCAR")
         self.assertEqual(task_properties("fp", str(stage), task), (3, 40))
-        task2 = "task.012.000005"
-        (stage / task2).mkdir()
-        shutil.copy(REPO_CONF_LMP, stage / task2 / "conf.lmp")
-        self.assertEqual(task_properties("model_devi", str(stage), task2), (12, 500))
 
     def test_unknown_properties_match_only_open_rules(self):
         """An unreadable structure file gives an unknown atom count, a

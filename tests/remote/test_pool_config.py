@@ -141,20 +141,6 @@ class TestPoolLoads(unittest.TestCase):
         for key in ("fp_name", "fp_max_jobs", "fp_accept"):
             self.assertNotIn(key, mdata)
 
-    def test_three_entry_model_devi_pool(self):
-        entries = [shell_entry(), shell_entry(), shell_entry()]
-        mdata = convert_mdata(
-            {"fp": shell_entry(), "model_devi": entries}, pool_stages=POOL_STAGES
-        )
-        pool = mdata["dispatch_pools"]["model_devi"]
-        self.assertEqual(
-            [e["name"] for e in pool["entries"]], ["entry0", "entry1", "entry2"]
-        )
-        self.assertEqual(mdata["model_devi_command"], entries[0]["command"])
-        self.assertEqual(mdata["model_devi_machine"], entries[0]["machine"])
-        self.assertEqual(mdata["model_devi_resources"], entries[0]["resources"])
-        self.assertEqual(mdata["model_devi_group_size"], 1)
-
     def test_dispatch_options_reach_the_pool(self):
         mdata = convert_mdata(
             {
@@ -512,6 +498,22 @@ class TestPoolUnsupportedStages(unittest.TestCase):
         self.assertEqual(converted["train_command"], shell_entry()["command"])
         self.assertNotIn("dispatch_pools", converted)
 
+    def test_model_devi_pool_warns_and_uses_first_entry(self):
+        """Only fp is dispatched over a pool: exploration runs on one
+        machine, upstream's path, even in dpgen run.
+        """
+        entries = [shell_entry(), shell_entry(command="lmp_gpu")]
+        mdata = {"fp": [shell_entry(), shell_entry()], "model_devi": entries}
+        with self._capture_warnings() as warnings:
+            converted = convert_mdata(mdata, pool_stages=POOL_STAGES)
+        self.assertTrue(
+            any("model_devi" in line and "not supported" in line for line in warnings),
+            f"no model_devi warning in {warnings}",
+        )
+        self.assertEqual(converted["model_devi_command"], entries[0]["command"])
+        self.assertEqual(converted["model_devi_machine"], entries[0]["machine"])
+        self.assertEqual(list(converted["dispatch_pools"]), ["fp"])
+
     def test_default_call_warns_and_uses_first_entry(self):
         """convert_mdata without extra arguments behaves for pools as the
         other commands need: warn, first entry (only run_iter opts in).
@@ -660,9 +662,7 @@ class TestLocalRoot(unittest.TestCase):
 
 class TestRunIterEnablesPools(unittest.TestCase):
     def test_run_iter_passes_pool_stages(self):
-        """Dpgen run is the one command that turns pools on for fp and
-        model_devi.
-        """
+        """Dpgen run is the one command that turns pools on for fp."""
         from dpgen.generator import run as rund
 
         mdata = {"fp": [shell_entry(), shell_entry()]}

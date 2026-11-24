@@ -1,6 +1,6 @@
 """Work-sharing dispatcher: one stage's tasks on a pool of machines (P3a).
 
-This module runs the tasks of a single stage (fp or model_devi) over a pool
+This module runs the tasks of a single stage (fp) over a pool
 of machines at once: the tasks are cut into batches, a free entry takes the
 next batch, and each batch becomes one dpdispatcher `Submission` on that
 entry's machine.  Everything a batch needs comes from the checked pool of
@@ -52,7 +52,7 @@ is dropped as in P4a.  P5 routes tasks by the entries' `accept` rules
 stops before its first submission when a queued task has no accepting
 entry, and when every entry accepting some task is dropped, the other
 tasks carry on to the end and the stage then stops naming those tasks.
-P7a/P7b connect the dispatcher to the fp and model_devi steps.
+P7a connects the dispatcher to the fp step.
 """
 
 import glob
@@ -94,7 +94,6 @@ DEFAULT_UNREACHABLE_TIMEOUT = 7200
 # atom count unknown.
 _STAGE_STRUCTURE_FILE = {
     "fp": ("POSCAR", "vasp/poscar"),
-    "model_devi": ("conf.lmp", "lammps/lmp"),
 }
 
 
@@ -102,11 +101,9 @@ def task_properties(stage: str, stage_dir, task: str) -> tuple:
     """(system index, atom count) of a task folder; None where unknown.
 
     The system index is the first number of DP-GEN's task folder name
-    (`task.SSS.FFFFFF` in both stages); a name without one has none.
-    The atom count comes from the task's structure file - `POSCAR` for
-    VASP-style fp tasks, the LAMMPS data file `conf.lmp` for model_devi
-    - read with dpdata, the reader DP-GEN uses for these files
-    already.  Another fp style, a missing file or an unreadable one
+    (`task.SSS.FFFFFF`); a name without one has none.  The atom count
+    comes from the task's structure file - `POSCAR` for VASP-style fp
+    tasks - read with dpdata, the reader DP-GEN uses for it already.  Another fp style, a missing file or an unreadable one
     gives an unknown atom count.  The caller reads a file once per run
     of the stage; nothing here caches.
     """
@@ -171,7 +168,7 @@ def run_stage_on_pool(
     Parameters
     ----------
     stage : str
-        Stage name, "fp" or "model_devi"; used in logs and batch labels.
+        Stage name, "fp"; used in logs and batch labels.
     tasks : list of str
         Task folder paths, relative to `stage_dir`, in the order the
         dispatcher hands them out.
