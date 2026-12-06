@@ -461,6 +461,12 @@ class _PoolDispatcher:
             try:
                 entry.machine = Machine.load_from_dict(self._machine_dict(entry))
             except Exception as e:
+                if not _connection_error(e):
+                    # a setup that fails for any other reason fails again on
+                    # every retry (a remote_root whose parent folder does not
+                    # exist, say); stop now, as a single machine would,
+                    # instead of pausing and retrying for unreachable_timeout
+                    raise RuntimeError(self._setup_error(entry, e)) from e
                 self._entry_trouble(entry, None, e)
 
         queue, inflight, busy = self._reopen_batches(stats)
@@ -1147,6 +1153,22 @@ class _PoolDispatcher:
         self._write_record()
         if gave_up:
             raise RuntimeError(self._gave_up_message(gave_up))
+
+    def _setup_error(self, entry, error) -> str:
+        """Why the stage stops when an entry's machine cannot be set up."""
+        text = (
+            f"{self.stage}: entry '{entry.name}': its machine could not be set "
+            f"up: {self._error_text(error)}.  This is not a connection error, "
+            "so the stage stops instead of retrying; check the entry's machine "
+            "settings"
+        )
+        if any(isinstance(e, FileNotFoundError) for e in _error_chain(error)):
+            remote_root = entry.machine_dict.get("remote_root", "")
+            text += (
+                f" (the parent folder of remote_root {remote_root!r} must exist "
+                "on the machine)"
+            )
+        return text
 
     def _entry_by_name(self, name):
         for entry in self.entries:

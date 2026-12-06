@@ -886,6 +886,35 @@ class PoolConnectionTest(unittest.TestCase):
         self.assertEqual(self.run_count("solo", "task.001"), 2)  # stale ignored
         self.assertEqual(self.read_record()["attempts"], {"task.001": 1})
 
+    def test_machine_setup_error_stops_the_stage_at_once(self):
+        """Found on a real GPU host: a remote_root whose parent folder is
+        missing makes the SSH context's mkdir raise FileNotFoundError at
+        setup.  That is a configuration error, not an outage: the stage
+        stops at once with a hint instead of retrying for
+        unreachable_timeout.  An outage at setup still pauses the entry.
+        """
+        tasks = self.make_tasks(1)
+        entries = [
+            self.entry("lost", self.command("lost")),
+            self.entry("ok", self.command("ok")),
+        ]
+        real = pool_module.Machine
+
+        class MissingParent:
+            @staticmethod
+            def load_from_dict(machine_dict):
+                if "remote_lost" in machine_dict["remote_root"]:
+                    raise FileNotFoundError(2, "No such file")
+                return real.load_from_dict(machine_dict)
+
+        with self.assertRaises(RuntimeError) as ctx:
+            self.dispatch(tasks, entries, machine_class=MissingParent)
+        message = str(ctx.exception)
+        self.assertIn("entry 'lost'", message)
+        self.assertIn("not a connection error", message)
+        self.assertIn("parent folder of remote_root", message)
+        self.assertEqual(self.run_count("ok", "task.000"), 0)  # nothing ran
+
 
 if __name__ == "__main__":
     unittest.main()
