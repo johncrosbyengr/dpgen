@@ -391,6 +391,37 @@ class TestPoolStrictChecks(unittest.TestCase):
             "cpu_per_node",  # dargs's "Did you mean" suggestion
         )
 
+    def test_cvasp_in_resources_is_allowed(self):
+        """Review #8: cvasp is dpgen's own resources key, as on a single
+        machine; the strict check of dpdispatcher's keys must let it by.
+        """
+        resources = {"number_node": 1, "cpu_per_node": 4, "group_size": 1}
+        converted = convert_mdata(
+            {
+                "fp": [
+                    shell_entry(resources={**resources, "cvasp": True}),
+                    shell_entry(resources={**resources, "cvasp": True}),
+                ]
+            },
+            pool_stages=POOL_STAGES,
+        )
+        entries = converted["dispatch_pools"]["fp"]["entries"]
+        self.assertTrue(all(e["resources"]["cvasp"] is True for e in entries))
+
+    def test_cvasp_must_be_a_boolean(self):
+        self.assertBad(
+            shell_entry(
+                resources={
+                    "number_node": 1,
+                    "cpu_per_node": 4,
+                    "group_size": 1,
+                    "cvasp": "yes",
+                }
+            ),
+            "entry 'entry1'",
+            "cvasp",
+        )
+
     def test_unknown_key_in_machine(self):
         self.assertBad(
             shell_entry(machine={**shell_entry()["machine"], "hostnme": "cluster-a"}),

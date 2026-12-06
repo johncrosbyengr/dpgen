@@ -360,7 +360,14 @@ class PoolConnectionTest(unittest.TestCase):
             self.entry("weak", self.command("weak", sleep=0.02)),
             self.entry("sound", self.command("sound", sleep=0.02)),
         ]
-        faults = {"weak": {"handle_unexpected_submission_state": 3}}
+
+        # a scheduler that refuses the job, not an outage: that is the
+        # entry's failure (connection errors are tested below)
+        def refused(submission, call_number):
+            if call_number <= 3:
+                raise RuntimeError("qsub: Bad UID for job execution")
+
+        faults = {"weak": {"handle_unexpected_submission_state": refused}}
         stats, logs = self.captured_warnings(
             self.dispatch, tasks, entries, disable_after=2, faults=faults
         )
@@ -411,9 +418,9 @@ class PoolConnectionTest(unittest.TestCase):
         self.assertEqual(stats["crash"]["batches"], 2)  # released, then worked
         self.assertEqual(stats["crash"]["failures"], 0)
         self.assertEqual(self.run_count("crash", "task.000"), 0)  # never ran
-        attempts = self.read_record()["attempts"]
-        self.assertEqual(attempts["task.000"], 1)  # one attempt, elsewhere
-        self.assertEqual(attempts.get("task.001", 0), 0)
+        # the bind failed on an outage: no attempt is counted (the
+        # task ran elsewhere) and the entry carries no failure streak
+        self.assertEqual(self.read_record()["attempts"], {})
         # the deferred clean ran on the reconnect (no folder locally was
         # made, and crash's remote root is empty after the run)
         self.assertEqual(len(list((self.root / "remote_crash").iterdir())), 0)
@@ -498,7 +505,7 @@ class PoolConnectionTest(unittest.TestCase):
         self.assertEqual(joined.count("hit EOFError"), 2)
         self.assertEqual(joined.count("its batch stays in flight"), 2)
         self.assertNotIn("is dropped", joined)
-        self.assertNotIn("could not download results", joined)
+        self.assertNotIn("some results are missing", joined)
 
     def test_missing_results_are_judged_at_once(self):
         # P4b-fix2 rule 2: FileNotFoundError is the one exception dpdispatcher
@@ -517,7 +524,7 @@ class PoolConnectionTest(unittest.TestCase):
         joined = "\n".join(logs.output)
         # named as missing results once, and the entry was not paused: the
         # task went straight back to the queue, where the other entry took it
-        self.assertEqual(joined.count("could not download results"), 1)
+        self.assertEqual(joined.count("some results are missing"), 1)
         self.assertNotIn("pausing", joined)
         self.assertEqual(self.run_count("ghost", "task.000"), 1)
         self.assertEqual(self.run_count("ok", "task.000"), 1)
@@ -700,6 +707,184 @@ class PoolConnectionTest(unittest.TestCase):
             self.assertEqual(len(rec["job_ids"]), 2)
             self.assertTrue(rec["hash"])
         self.assertEqual(self.read_record()["in_flight"], [])
+
+    # ------------------------------------------- adversarial review fixes
+
+    class Interrupt(Exception):
+        """Raised from the dispatcher's sleep: a crash with a batch in flight."""
+
+    def interrupted(self, tasks, entries, **kwargs):
+        """Run the stage until its first sleep, then crash it: the batch
+        it just started stays in flight (its jobs keep running) and in
+        the record.
+        """
+        real = pool_module.time
+        test = self
+
+        class Crash:
+            time = real.time
+
+            @staticmethod
+            def sleep(seconds):
+                raise test.Interrupt()
+
+        pool_module.time = Crash
+        try:
+            with self.assertRaises(self.Interrupt):
+                self.dispatch(tasks, entries, **kwargs)
+        finally:
+            pool_module.time = real
+        self.assertEqual(len(self.read_record()["in_flight"]), 1)
+
+    def test_restart_whose_reattach_defers_finishes_the_batch(self):
+        """Review #1: a reattach that hits trouble at startup waits for the
+        entry's reconnect; before, its tasks were dropped and the stage
+        returned as if done.
+        """
+        tasks = self.make_tasks(2)
+        entries = [self.entry("solo", self.command("solo", sleep=0.3), max_jobs=2)]
+        self.interrupted(tasks, entries)
+        faults = {"solo": {"try_recover_from_json": 1}}
+        stats, logs = self.captured_warnings(
+            self.dispatch, tasks, entries, faults=faults
+        )
+        self.assert_all_finished(tasks)
+        for task in tasks:
+            self.assertEqual(self.run_count("solo", task), 1, task)  # reattached
+        record = self.read_record()
+        self.assertEqual(record["finished"], tasks)
+        self.assertEqual(record["in_flight"], [])
+
+    def test_batch_lost_on_reconnect_is_handed_out_again(self):
+        """Review #2: an entry unreachable at restart whose configuration
+        changed loses its recorded batch on reconnect; the tasks go back
+        to the queue and run, as the warning says.
+        """
+        tasks = self.make_tasks(2)
+        entries = [self.entry("solo", self.command("solo", sleep=0.3), max_jobs=2)]
+        self.interrupted(tasks, entries)
+        # a new submission hash
+        entries[0]["resources"] = {"num_cores": 1, "envs": {"CHANGED": "1"}}
+        real = pool_module.Machine
+        builds = []
+
+        class FlakyMachine:
+            @staticmethod
+            def load_from_dict(machine_dict):
+                builds.append(1)
+                if len(builds) == 1:
+                    raise RuntimeError(OUTAGE)
+                return real.load_from_dict(machine_dict)
+
+        stats, logs = self.captured_warnings(
+            self.dispatch, tasks, entries, machine_class=FlakyMachine
+        )
+        self.assert_all_finished(tasks)
+        joined = "\n".join(logs.output)
+        self.assertIn("the entry's configuration has changed", joined)
+        record = self.read_record()
+        self.assertEqual(record["finished"], tasks)
+        self.assertEqual(record["attempts"], dict.fromkeys(tasks, 1))
+        for task in tasks:
+            # the old job ran out in its old folder, then the task ran anew
+            self.assertEqual(self.run_count("solo", task), 2, task)
+
+    def test_tasks_are_judged_by_path_not_position(self):
+        """Review #4: dpdispatcher lists a recovered submission's tasks in
+        job order, not the batch's.  Here the list is reversed before the
+        download; the task that succeeded must still count as finished.
+        """
+        tasks = self.make_tasks(2)
+        root = self.root.as_posix()
+        (self.root / "fail_task.001").touch()
+        command = self.command("solo") + (
+            f' f="{root}/fail_$(basename "$PWD")"; '
+            'if [ -e "$f" ]; then rm "$f"; exit 1; fi'
+        )
+        entries = [self.entry("solo", command, max_jobs=2)]
+
+        def reverse(submission, call_number):
+            submission.belonging_tasks = list(reversed(submission.belonging_tasks))
+
+        faults = {"solo": {"download_jobs": reverse}}
+        stats = self.dispatch(tasks, entries, faults=faults)
+        self.assert_all_finished(tasks)
+        self.assertEqual(self.run_count("solo", "task.000"), 1)  # not rerun
+        self.assertEqual(self.run_count("solo", "task.001"), 2)
+        self.assertEqual(self.read_record()["attempts"], {"task.001": 1})
+
+    def test_uncertain_submission_is_held_not_released(self):
+        """Review #5: when the batch type cannot tell whether the job was
+        queued, the batch stays (no attempt, no clean of its folder) and
+        its continuation looks for the job before submitting.
+        """
+        from dpgen.dispatcher.torque import SubmitUncertain
+
+        tasks = self.make_tasks(2)
+        entries = [self.entry("solo", self.command("solo"), max_jobs=2)]
+
+        def uncertain(submission, call_number):
+            if call_number == 1:
+                raise SubmitUncertain("qsub printed no job id")
+
+        faults = {"solo": {"handle_unexpected_submission_state": uncertain}}
+        stats, logs = self.captured_warnings(
+            self.dispatch, tasks, entries, faults=faults
+        )
+        self.assert_all_finished(tasks)
+        for task in tasks:
+            self.assertEqual(self.run_count("solo", task), 1, task)
+        self.assertEqual(self.read_record()["attempts"], {})
+        self.assertEqual(stats["solo"]["batches"], 1)  # the same batch went on
+        self.assertEqual(stats["solo"]["failures"], 0)
+        self.assertIn("hit SubmitUncertain", "\n".join(logs.output))
+
+    def test_connection_error_at_submission_neither_counts_nor_streaks(self):
+        """Review #6: an outage while starting a batch pauses the entry;
+        it counts no attempt and no failed batch, so short outages never
+        drop the entry (unreachable_timeout does that).
+        """
+        tasks = self.make_tasks(4)
+        entries = [
+            self.entry("weak", self.command("weak", sleep=0.02)),
+            self.entry("sound", self.command("sound", sleep=0.02)),
+        ]
+        faults = {"weak": {"handle_unexpected_submission_state": 3}}
+        stats, logs = self.captured_warnings(
+            self.dispatch, tasks, entries, disable_after=2, faults=faults
+        )
+        self.assert_all_finished(tasks)
+        joined = "\n".join(logs.output)
+        self.assertIn("hit RuntimeError", joined)
+        self.assertNotIn("is dropped", joined)
+        self.assertEqual(self.read_record()["attempts"], {})
+        for task in tasks:
+            runs = self.run_count("weak", task) + self.run_count("sound", task)
+            self.assertEqual(runs, 1, task)
+
+    def test_one_missing_file_keeps_the_batch_other_results(self):
+        """Review #7: one task's missing backward file no longer throws
+        away the batch's other results.  And a result file left by an
+        earlier attempt never counts for a later one.
+        """
+        tasks = self.make_tasks(2)
+        root = self.root.as_posix()
+        (self.root / "skip_task.001").touch()
+        # a stale extra.txt from an earlier attempt of task.001
+        (self.stage / "task.001" / "extra.txt").write_text("old\n")
+        command = self.command("solo") + (
+            f' f="{root}/skip_$(basename "$PWD")"; '
+            'if [ -e "$f" ]; then rm "$f"; else touch extra.txt; fi'
+        )
+        entries = [self.entry("solo", command, max_jobs=2)]
+        stats, logs = self.captured_warnings(
+            self.dispatch, tasks, entries, backward_files=[RESULT, "extra.txt"]
+        )
+        self.assert_all_finished(tasks)
+        self.assertIn("some results are missing", "\n".join(logs.output))
+        self.assertEqual(self.run_count("solo", "task.000"), 1)  # kept
+        self.assertEqual(self.run_count("solo", "task.001"), 2)  # stale ignored
+        self.assertEqual(self.read_record()["attempts"], {"task.001": 1})
 
 
 if __name__ == "__main__":

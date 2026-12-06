@@ -58,6 +58,7 @@ P7a connects the dispatcher to the fp step.
 import glob
 import json
 import os
+import shutil
 import time
 from collections import deque
 from collections.abc import Callable
@@ -67,6 +68,12 @@ from typing import Any
 import dpdata
 from dpdispatcher import Machine, Resources, Submission, Task
 from dpdispatcher.utils.job_status import JobStatus
+from dpdispatcher.utils.utils import RetrySignal
+
+try:
+    from paramiko import SSHException as _SSHException
+except ImportError:  # paramiko comes with dpdispatcher; be safe anyway
+    _SSHException = None
 
 from dpgen import dlog
 
@@ -436,7 +443,7 @@ class _PoolDispatcher:
             raise ValueError("the task list should not repeat a task")
 
         stats = {
-            entry.name: {"tasks": 0, "batches": 0, "failures": 0}
+            entry.name: {"tasks": 0, "rejected": 0, "batches": 0, "failures": 0}
             for entry in self.entries
         }
         self._stats = stats  # also used when a batch reopens on a reconnect
@@ -500,6 +507,21 @@ class _PoolDispatcher:
             # the rest of the stage; it stops with them now
             raise RuntimeError(
                 self._unplaceable_message(sorted(self._unplaceable), True)
+            )
+        # the loop's exit must mean every task is done: a task neither
+        # finished nor rejected was dropped by a bug, and the stage's post
+        # step would silently skip it
+        undone = [
+            task
+            for task in self._record["tasks"]
+            if task not in self._record["finished"]
+            and task not in self._record["rejected"]
+        ]
+        if undone:
+            raise RuntimeError(
+                f"{self.stage}: the dispatcher stopped with {len(undone)} tasks "
+                f"neither finished nor rejected: {', '.join(sorted(undone))}; "
+                f"the dispatch record {RECORD_NAME} keeps them for a restart"
             )
         self._log_summary(stats)
         return stats
@@ -834,6 +856,10 @@ class _PoolDispatcher:
             if status == "defer":
                 return  # paused again; the rest wait for the next pause
             self._reopen_pending[entry.name].remove(rec)
+            if status == "lost":
+                # _lose_batch counted the attempt; the tasks are handed
+                # out again, as its warning says
+                self._queue.extendleft(reversed(rec["tasks"]))
         held = [b for b in inflight if b.entry_index == entry.index]
         if held:
             self._continue_batch(entry, held[0])
@@ -853,6 +879,7 @@ class _PoolDispatcher:
                 "version": 1,
                 "tasks": list(tasks),
                 "finished": set(),
+                "rejected": set(),
                 "attempts": dict.fromkeys(tasks, 0),
                 "next_batch": 0,
                 "in_flight": [],
@@ -898,6 +925,9 @@ class _PoolDispatcher:
             "version": 1,
             "tasks": list(tasks),
             "finished": {task for task in data.get("finished", []) if task in known},
+            # ran to the end but failed the task check: done, left for the
+            # stage's own post step to count (not run again on a restart)
+            "rejected": {task for task in data.get("rejected", []) if task in known},
             # attempts count within one run of the stage (P4a rule 5): a
             # rerun starts every unfinished task's max_attempts budget
             # afresh, so the record's attempts are not carried over
@@ -918,6 +948,7 @@ class _PoolDispatcher:
             "stage": self.stage,
             "tasks": list(self._record["tasks"]),
             "finished": sorted(self._record["finished"]),
+            "rejected": sorted(self._record["rejected"]),
             "attempts": {
                 task: tries
                 for task, tries in sorted(self._record["attempts"].items())
@@ -954,8 +985,14 @@ class _PoolDispatcher:
             if entry.machine is None or self._in_trouble(entry):
                 self._reopen_pending[entry.name].append(rec)
                 continue
-            if self._reopen_one(entry, rec, inflight, busy) == "lost":
+            status = self._reopen_one(entry, rec, inflight, busy)
+            if status == "lost":
                 lost.extend(rec["tasks"])
+            elif status == "defer":
+                # the reattach hit trouble and paused the entry: the batch
+                # waits for its reconnect, like a batch of an entry that
+                # was in trouble from the start
+                self._reopen_pending[entry.name].append(rec)
         running = {task for rec in self._record["in_flight"] for task in rec["tasks"]}
         lost_set = set(lost)
         queue = deque(lost)  # retried tasks at the head, as after a failure
@@ -963,6 +1000,7 @@ class _PoolDispatcher:
             task
             for task in self._record["tasks"]
             if task not in self._record["finished"]
+            and task not in self._record["rejected"]
             and task not in running
             and task not in lost_set
         )
@@ -1242,8 +1280,13 @@ class _PoolDispatcher:
         already) for the entry's reconnect to clean.
         """
         entry = self.entries[batch.entry_index]
-        if batch.submission is not None and self._job_ids(batch.submission):
-            self._entry_trouble(entry, batch, error)  # held: rules 4 and 11
+        if batch.submission is not None and (
+            self._job_ids(batch.submission) or _submit_uncertain(error)
+        ):
+            # held (rules 4 and 11): a job reached the scheduler, or may
+            # have (the batch type could not tell); its continuation looks
+            # for the job before submitting anything
+            self._entry_trouble(entry, batch, error)
             return True
         self._entry_trouble(entry, batch, error)
         if batch.submission is not None:
@@ -1257,6 +1300,14 @@ class _PoolDispatcher:
             # saw the batch; the folder an SSH bind may have created is
             # cleaned from the rebuilt batch when the entry reconnects
             self._pending_clean[entry.name] = batch
+        queue = self._queue
+        if _connection_error(error):
+            # the entry could not be reached: nothing says the tasks or the
+            # machine are bad.  The pause and unreachable_timeout deal with
+            # the entry, as they do for an entry in trouble while polling;
+            # no attempt, no avoidance, no failure streak
+            queue.extendleft(reversed(batch.tasks))
+            return False
         gave_up = []
         for task in batch.tasks:
             self._avoided.setdefault(task, set()).add(entry.index)
@@ -1266,7 +1317,6 @@ class _PoolDispatcher:
         self._judge_entry(entry, self._error_text(error))
         if gave_up:
             raise RuntimeError(self._gave_up_message(gave_up))
-        queue = self._queue
         queue.extendleft(reversed(batch.tasks))  # retried at the head (P4a)
         return False
 
@@ -1314,16 +1364,21 @@ class _PoolDispatcher:
         # sleeps inside its own loop for up to 24 hours, which would block
         # this single-threaded dispatcher and every other entry with it
         # (P4b-fix2 rule 1)
+        for task in batch.tasks:
+            self._clear_results(task)
         try:
-            submission.download_jobs()
-        except FileNotFoundError as e:
-            # nothing was found where the results should be: the
-            # missing-results report of P3a-fix1, not trouble - the file
-            # check below judges the tasks at once
-            dlog.warning(
-                f"{self.stage}: entry '{entry.name}' batch {batch.label}: "
-                f"could not download results: {e}"
-            )
+            try:
+                submission.download_jobs()
+            except FileNotFoundError as e:
+                # a declared file is missing on the remote side.  The plain
+                # download fetches nothing then, so fetch what does exist,
+                # task by task; the file check below judges each task at
+                # once (the missing-results report of P3a-fix1, not trouble)
+                dlog.warning(
+                    f"{self.stage}: entry '{entry.name}' batch {batch.label}: "
+                    f"some results are missing ({e}); downloading the rest"
+                )
+                submission.download_jobs(include_failed=True)
         except Exception as e:
             # a failing download is trouble every time (P4b-fix2 rule 3):
             # the batch waits for the entry's reconnect and downloads then,
@@ -1345,21 +1400,45 @@ class _PoolDispatcher:
                 batch.error_info_trouble = True
                 self._entry_trouble(entry, batch, e)
                 return False
-        finished, unfinished = [], []
-        for task, task_obj in zip(batch.tasks, submission.belonging_tasks, strict=True):
+        # matched by path, never by position: a recovered submission lists
+        # its tasks in its (shuffled) job order, not in the batch's order
+        task_objs = {
+            os.path.normpath(task_obj.task_work_path): task_obj
+            for task_obj in submission.belonging_tasks
+        }
+        finished, rejected, unfinished = [], [], []
+        for task in batch.tasks:
+            task_obj = task_objs.get(os.path.normpath(task))
             if (
-                task_obj.task_state == JobStatus.finished
-                and self._results_present(task)
-                and (self.task_check is None or self.task_check(task))
+                task_obj is None
+                or task_obj.task_state != JobStatus.finished
+                or not self._results_present(task)
             ):
+                unfinished.append(task)
+            elif self.task_check is None or self.task_check(task):
                 finished.append(task)
             else:
-                unfinished.append(task)
+                # the job ran to the end and delivered its files, but the
+                # stage's completeness check says no (VASP that stopped
+                # early, say).  That is the task's own result, not the
+                # machine's fault: as on the single-machine path it is not
+                # run again, and the stage's post step counts it against
+                # ratio_failed
+                rejected.append(task)
         stats[entry.name]["tasks"] += len(finished)
+        stats[entry.name]["rejected"] += len(rejected)
+        if rejected:
+            dlog.warning(
+                f"{self.stage}: entry '{entry.name}' batch {batch.label}: "
+                f"{len(rejected)} tasks ran to the end but failed the "
+                f"completeness check and are not run again: "
+                f"{', '.join(rejected)}"
+            )
         # the batch's outcome goes to the record before the remote folder
         # is removed: a crash between the two leaves at most an unused
         # folder, never finished work that is forgotten and run again
         self._record["finished"].update(finished)
+        self._record["rejected"].update(rejected)
         self._record["in_flight"].remove(self._inflight_rec(batch))
         gave_up = []
         for task in unfinished:
@@ -1387,6 +1466,7 @@ class _PoolDispatcher:
             dlog.info(
                 f"{self.stage}: entry '{entry.name}' batch {batch.label} succeeded "
                 f"in {duration:.1f}s: {len(finished)} tasks"
+                + (f", {len(rejected)} rejected" if rejected else "")
             )
             return True
 
@@ -1436,6 +1516,10 @@ class _PoolDispatcher:
                 "folder would be renamed, so the stage stops here"
             )
         try:
+            # a job whose submission went wrong may be queued anyway: take
+            # its id from the remote job id file or the queue before the
+            # handler would submit it a second time
+            self._adopt_job_ids(batch)
             submission.update_submission_state()
             if not submission.check_all_finished():
                 submission.handle_unexpected_submission_state(continue_on_failure=True)
@@ -1648,12 +1732,86 @@ class _PoolDispatcher:
                 return False
         return True
 
+    def _clear_results(self, task: str) -> None:
+        """Remove a task's local backward files before its batch downloads.
+
+        Files left by an earlier failed attempt would otherwise mix with
+        this attempt's: an old OUTCAR next to a new vasprun.xml passes
+        the file check although this attempt never wrote an OUTCAR.
+        """
+        task_dir = os.path.join(self.stage_dir, task)
+        inputs = set(self.forward_files) | set(self.forward_common_files)
+        for name in self.backward_files:
+            if name in inputs:
+                continue  # an input the task needs again, never a stale result
+            if any(wildcard in name for wildcard in "*?["):
+                paths = glob.glob(
+                    os.path.join(glob.escape(task_dir), name), recursive=True
+                )
+            else:
+                paths = [os.path.join(task_dir, name)]
+            for path in paths:
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path)
+                elif os.path.lexists(path):
+                    os.remove(path)
+
     def _log_summary(self, stats: dict) -> None:
         for name, entry_stats in stats.items():
             dlog.info(
                 f"{self.stage}: entry '{name}': {entry_stats['tasks']} tasks run, "
+                f"{entry_stats['rejected']} rejected, "
                 f"{entry_stats['batches']} batches, {entry_stats['failures']} failures"
             )
+
+
+def _error_chain(error):
+    """The error and the errors it was raised from, outermost first.
+
+    dpdispatcher wraps a job's error in its own RuntimeError (`raise
+    ... from e`), so the cause is looked at, not only the outer error.
+    Only explicit causes are followed: an error merely raised while
+    another was being handled says nothing about that other one.
+    """
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        yield error
+        error = error.__cause__
+
+
+def _submit_uncertain(error) -> bool:
+    """Whether the batch type said a job may be queued without an id."""
+    return any(getattr(e, "submit_uncertain", False) for e in _error_chain(error))
+
+
+# local file errors say something about the task's files, not the link
+_LOCAL_FILE_ERRORS = (
+    FileNotFoundError,
+    FileExistsError,
+    PermissionError,
+    IsADirectoryError,
+    NotADirectoryError,
+)
+
+
+def _connection_error(error) -> bool:
+    """Whether an error is the machine being unreachable.
+
+    SSH and socket errors (paramiko's, EOF, timeouts, dpdispatcher's
+    RetrySignal and its "cannot connect ssh" error) count; errors about
+    files and every other error do not.
+    """
+    for e in _error_chain(error):
+        if isinstance(e, _LOCAL_FILE_ERRORS):
+            return False
+        if isinstance(e, (OSError, EOFError, RetrySignal)):
+            return True
+        if _SSHException is not None and isinstance(e, _SSHException):
+            return True
+        if isinstance(e, RuntimeError) and "cannot connect ssh" in str(e):
+            return True
+    return False
 
 
 def _is_int(value) -> bool:

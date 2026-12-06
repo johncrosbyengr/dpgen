@@ -33,6 +33,17 @@ from dpgen import dlog
 _EXTRA_WAITING_STATES = ("W", "T", "S")
 
 
+class SubmitUncertain(RuntimeError):
+    """qsub may have queued the job, but no job id is known for it.
+
+    Raised instead of submitting again.  The pool dispatcher (which
+    looks for the ``submit_uncertain`` attribute) keeps such a batch and
+    its remote folder, and looks for the job again when it continues.
+    """
+
+    submit_uncertain = True
+
+
 class TorqueTolerant(Torque):
     """Behave like dpdispatcher's Torque, but survive scheduler hiccups."""
 
@@ -115,8 +126,12 @@ class TorqueTolerant(Torque):
         blind retry would then run the job twice.  So every failed try
         first looks for the job in the queue; only when it is not there
         is qsub tried again, ``retry_attempts`` times in all, and then
-        the scheduler's error is raised.  If the lookup itself fails,
-        nothing is submitted again: both errors are raised together.
+        the scheduler's error is raised.  The lookup waits
+        ``retry_pause`` first, since a job the server just took may not
+        be listed yet.  Nothing is submitted again, and
+        :class:`SubmitUncertain` is raised, when the lookup itself fails
+        or when qsub exited 0 without printing a job id: the job may
+        well be queued, so only a later lookup can tell.
         """
         script_file_name = job.script_file_name
         script_str = self.gen_script(job)
@@ -131,8 +146,6 @@ class TorqueTolerant(Torque):
         )
         error = ""
         for attempt in range(self.retry_attempts):
-            if attempt:
-                time.sleep(self.retry_pause)
             ret, stdin, stdout, stderr = self.context.block_call(command)
             out_str = stdout.read().decode("utf-8")
             err_str = stderr.read().decode("utf-8")
@@ -150,10 +163,12 @@ class TorqueTolerant(Torque):
                     f"submit command {command} fails to execute. "
                     f"erro info: {err_str} return code {ret}"
                 )
+            # a job the server just accepted can take a moment to be listed
+            time.sleep(self.retry_pause)
             try:
                 accepted = self._find_accepted_job(script_file_name)
             except Exception as e:
-                raise RuntimeError(
+                raise SubmitUncertain(
                     f"{error} checking the queue for the accepted job failed "
                     f"too, not submitting again: {e}"
                 ) from e
@@ -164,6 +179,12 @@ class TorqueTolerant(Torque):
                 )
                 self.context.write_file(job_id_name, accepted)
                 return accepted
+            if ret == 0:
+                # qsub said it worked; a job id that got lost in its output
+                # does not mean the job is not queued
+                raise SubmitUncertain(
+                    f"{error} the job is not in the queue yet; not submitting again"
+                )
             dlog.warning(
                 f"{error} the job is not in the queue, "
                 f"{self.retry_attempts - attempt - 1} tries left"

@@ -278,6 +278,14 @@ def _check_pool(stage, entries, stage_options):
         except Exception as e:
             raise bad(f"invalid 'machine' for dpdispatcher: {e}") from e
         resources_dict = dict(entry["resources"])
+        # cvasp is dpgen's own resources key (run_fp reads it), not
+        # dpdispatcher's: allowed as on a single machine, as a boolean
+        if "cvasp" in resources_dict:
+            cvasp = resources_dict.pop("cvasp")
+            if not isinstance(cvasp, bool):
+                raise bad(
+                    f"'resources' key 'cvasp' should be true or false, got {cvasp!r}"
+                )
         resources_dict["batch_type"] = machine_dict["batch_type"]
         try:
             resources_dict = resources_schema.normalize_value(

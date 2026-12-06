@@ -23,7 +23,7 @@ from unittest import mock
 from dpdispatcher import Machine, Resources, Submission, Task
 from dpdispatcher.utils.job_status import JobStatus
 
-from dpgen.dispatcher.torque import TorqueTolerant
+from dpgen.dispatcher.torque import SubmitUncertain, TorqueTolerant
 from dpgen.remote.decide_machine import POOL_STAGES, convert_mdata
 
 JOB_ID = "101.cluster-a"
@@ -80,6 +80,9 @@ class FakeTorque:
                 exit 1 ;;
             accept_then_silent)
                 accept >/dev/null ;;
+            silent_unlisted)
+                # exit 0 without a job id, and the job is not (yet) listed
+                : ;;
             fail_then_ok)
                 fails=$(cat "$d/qsub_fail_times" 2>/dev/null || echo 1)
                 if [ "$n" -le "$fails" ]; then
@@ -527,6 +530,20 @@ class TestSubmitIdempotent(TorqueTestBase):
         self.assertIn("qsub: cannot connect to server", message)
         self.assertIn("qselect: operation timed out", message)
         self.assertIn("not submitting again", message)
+        self.assertEqual(self.fake.counter("qsub_calls"), 1)
+        self.assertIsInstance(ctx.exception, SubmitUncertain)
+
+    def test_silent_qsub_is_never_repeated(self):
+        """Review #5: qsub exits 0 but prints no job id, and the queue does
+        not list the job (yet).  It may well be queued, so qsub is not run
+        again; SubmitUncertain tells the pool to keep the batch.
+        """
+        self.fake.set("qsub_mode", "silent_unlisted")
+        machine = self.make_machine()
+        job = self.make_job(machine, "silent_unlisted")
+        with self.assertRaises(SubmitUncertain) as ctx:
+            self.submit(machine, job)
+        self.assertIn("gave no job id", str(ctx.exception))
         self.assertEqual(self.fake.counter("qsub_calls"), 1)
 
 

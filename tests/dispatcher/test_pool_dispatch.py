@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 
 from dpgen.dispatcher import pool as pool_module
-from dpgen.dispatcher.pool import run_stage_on_pool
+from dpgen.dispatcher.pool import RECORD_NAME, run_stage_on_pool
 
 INTERVAL = 0.05
 RESULT = "result.out"
@@ -312,15 +312,16 @@ class PoolDispatchTest(unittest.TestCase):
     # ------------------------------------------------------------ checking
 
     def test_task_check_hook(self):
-        """task_check can hold a task back; the dispatcher re-runs it."""
+        """A task whose job ran to the end but that task_check says no to
+        is rejected: done, not run again, and not the machine's fault
+        (the stage's post step counts it, as on the single-machine path).
+        """
         tasks = self.make_tasks(3)
-        seen = set()
+        seen = []
 
         def task_check(task):
-            if task in seen:
-                return True
-            seen.add(task)
-            return False
+            seen.append(task)
+            return task != "task.001"
 
         entries = [
             self.entry(
@@ -329,10 +330,15 @@ class PoolDispatchTest(unittest.TestCase):
         ]
         stats = self.dispatch(tasks, entries, task_check=task_check)
         self.assert_all_finished(tasks)
-        self.assertEqual(stats["single"]["tasks"], 3)
-        self.assertEqual(stats["single"]["failures"], 1)
-        self.assertEqual(stats["single"]["batches"], 2)
-        self.assertEqual(len(seen), 3)
+        self.assertEqual(stats["single"]["tasks"], 2)
+        self.assertEqual(stats["single"]["rejected"], 1)
+        self.assertEqual(stats["single"]["failures"], 0)
+        self.assertEqual(stats["single"]["batches"], 1)
+        self.assertEqual(sorted(seen), tasks)  # each judged once
+        with open(self.stage / RECORD_NAME) as fp:
+            record = json.load(fp)
+        self.assertEqual(record["rejected"], ["task.001"])
+        self.assertEqual(record["finished"], ["task.000", "task.002"])
 
     def test_outlog_names(self):
         """The log names go to dpdispatcher's Task and come back down."""
@@ -372,7 +378,9 @@ class PoolDispatchTest(unittest.TestCase):
 
     def test_empty_task_list(self):
         stats = self.dispatch([], [self.entry("a", self.fake_command(sleep=0.01))])
-        self.assertEqual(stats, {"a": {"tasks": 0, "batches": 0, "failures": 0}})
+        self.assertEqual(
+            stats, {"a": {"tasks": 0, "rejected": 0, "batches": 0, "failures": 0}}
+        )
 
     def test_pool_validation(self):
         tasks = self.make_tasks(1)

@@ -271,23 +271,30 @@ class FPOnPoolTest(unittest.TestCase):
         post_fp(0, JDATA_VASP)
         self.assertEqual(self.fp_frames(), len(tasks))
 
-    def test_check_fin_rejects_and_the_task_retries_elsewhere(self):
-        """check_fin is the pool's task_check: one machine's command
-        writes an OUTCAR that _vasp_check_fin rejects, so those tasks
-        return and finish on the other machine; every result post_fp
-        then sees is a real one.
+    def test_check_fin_rejection_is_left_to_post_fp(self):
+        """check_fin is the pool's task_check.  A task whose job ran to the
+        end but left an OUTCAR that _vasp_check_fin rejects is done: it is
+        not run again and does not count against its machine, and post_fp
+        counts it against ratio_failed, as on the single-machine path
+        (review #3).
         """
         tasks = self.make_tasks(3)
         mdata = self.machine([self.entry("bad", broken=True), self.entry("good")])
         run_fp(0, JDATA_VASP, mdata)
+        bad, good = self.counters("bad"), self.counters("good")
+        self.assertTrue(bad, "the bad machine ran no task")
         for task in tasks:
-            # once on the good machine, at most once on the bad one, and
-            # it is the good machine's OUTCAR that stayed in the task
-            self.assertEqual(self.counters("good").get(task, 0), 1, task)
-            self.assertLessEqual(self.counters("bad").get(task, 0), 1, task)
-            self.assert_labeled(task)
-        post_fp(0, JDATA_VASP)
-        self.assertEqual(self.fp_frames(), len(tasks))
+            self.assertEqual(self.runs(task), 1, task)
+        with open(self.stage / pool_module.RECORD_NAME) as fp:
+            record = json.load(fp)
+        self.assertEqual(record["rejected"], sorted(bad))
+        self.assertEqual(record["finished"], sorted(good))
+        self.assertEqual(record["attempts"], {})
+        with self.assertRaises(RuntimeError) as ctx:
+            post_fp(0, JDATA_VASP)
+        self.assertIn("too many", str(ctx.exception))
+        post_fp(0, dict(JDATA_VASP, ratio_failed=1.0))
+        self.assertEqual(self.fp_frames(), len(good))
 
     def test_routing_end_to_end(self):
         """P5 accept rules route the tasks of a real fp stage: the sys-0
