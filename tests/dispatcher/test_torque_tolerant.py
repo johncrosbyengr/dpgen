@@ -23,7 +23,11 @@ from unittest import mock
 from dpdispatcher import Machine, Resources, Submission, Task
 from dpdispatcher.utils.job_status import JobStatus
 
-from dpgen.dispatcher.torque import SubmitUncertain, TorqueTolerant
+from dpgen.dispatcher.torque import (
+    UNLIMITED_WALLTIME,
+    SubmitUncertain,
+    TorqueTolerant,
+)
 from dpgen.remote.decide_machine import POOL_STAGES, convert_mdata
 
 JOB_ID = "101.cluster-a"
@@ -124,6 +128,33 @@ class FakeTorque:
                 if [ -n "$tail" ]; then printf '\\t%s\\n' "$tail"; fi
                 echo "    submit_args = -q gpu-queue $script"
             } | tee "$d/qstat_f_last"
+            exit 0
+        fi
+        if [ "$1" = "-B" ]; then
+            # server attributes: default queue and, if set, the walltime cap
+            n=$(cat "$d/qstat_B_calls" 2>/dev/null || echo 0)
+            echo $((n+1)) > "$d/qstat_B_calls"
+            if [ -e "$d/qstat_B_fail" ]; then
+                echo "qstat: cannot connect to server cluster-a:15004" >&2
+                exit 1
+            fi
+            echo "Server: cluster-a"
+            echo "    default_queue = $(cat "$d/default_queue" 2>/dev/null || echo batch)"
+            if [ -f "$d/server_max_walltime" ]; then
+                echo "    resources_max.walltime = $(cat "$d/server_max_walltime")"
+            fi
+            exit 0
+        fi
+        if [ "$1" = "-Q" ]; then
+            # one queue's attributes: a 1 h default and, if set, a cap
+            n=$(cat "$d/qstat_Q_calls" 2>/dev/null || echo 0)
+            echo $((n+1)) > "$d/qstat_Q_calls"
+            echo "$3" > "$d/qstat_Q_queue"
+            echo "Queue: $3"
+            echo "    resources_default.walltime = 01:00:00"
+            if [ -f "$d/queue_max_walltime" ]; then
+                echo "    resources_max.walltime = $(cat "$d/queue_max_walltime")"
+            fi
             exit 0
         fi
         if [ "$1" = "-l" ]; then
@@ -236,7 +267,7 @@ class TorqueTestBase(unittest.TestCase):
         machine.retry_pause = 0.01  # tests never wait the real 30 s
         return machine
 
-    def make_submission(self, machine, tag):
+    def make_submission(self, machine, tag, **resources_extra):
         stage = self.root / f"stage_{tag}"
         (stage / "task.000").mkdir(parents=True)
         (stage / "task.000" / "in.txt").write_text("in\n")
@@ -247,6 +278,7 @@ class TorqueTestBase(unittest.TestCase):
                 "gpu_per_node": 0,
                 "queue_name": "gpu-queue",
                 "group_size": 1,
+                **resources_extra,
             }
         )
         task = Task(
@@ -267,8 +299,8 @@ class TorqueTestBase(unittest.TestCase):
         Path(machine.context.remote_root).mkdir(parents=True, exist_ok=True)
         return submission
 
-    def make_job(self, machine, tag):
-        return self.make_submission(machine, tag).belonging_jobs[0]
+    def make_job(self, machine, tag, **resources_extra):
+        return self.make_submission(machine, tag, **resources_extra).belonging_jobs[0]
 
     def set_state(self, letter):
         self.fake.set("state", letter)
@@ -676,14 +708,139 @@ class TestScriptIdentical(TorqueTestBase):
             job = self.make_job(machine, tag)
             scripts[batch_type] = machine.gen_script(job)
             headers[batch_type] = machine.gen_script_header(job)
-        self.assertEqual(headers["Torque"], headers["TorqueTolerant"])
+        # the one difference: TorqueTolerant asks for a walltime
+        line = f"#PBS -l walltime={UNLIMITED_WALLTIME}\n"
+        self.assertIn(line, headers["TorqueTolerant"])
+        self.assertEqual(headers["Torque"], headers["TorqueTolerant"].replace(line, ""))
 
         def normalize(text):
-            return re.sub(r"[0-9a-f]{32,}", "HASH", text)
+            return re.sub(r"[0-9a-f]{32,}", "HASH", text).replace(line, "")
 
         self.assertEqual(
             normalize(scripts["Torque"]), normalize(scripts["TorqueTolerant"])
         )
+
+
+class TestWalltime(TorqueTestBase):
+    """Every job asks for a walltime: Torque queues with a short
+    resources_default.walltime (one hour on some lab clusters) would
+    otherwise kill long VASP jobs.
+    """
+
+    def header(self, tag="w", template=None, **kwargs):
+        machine = self.make_machine()
+        extra = {}
+        if kwargs:
+            extra["kwargs"] = kwargs
+        if template is not None:
+            path = self.root / f"hdr_{tag}.sub"
+            path.write_text(template)
+            extra["strategy"] = {"customized_script_header_template_file": str(path)}
+        job = self.make_job(machine, tag, **extra)
+        return machine, job, machine.gen_script_header(job)
+
+    def walltime_lines(self, header):
+        return [line for line in header.splitlines() if "walltime" in line]
+
+    def test_explicit_walltime_is_used_without_asking_the_queue(self):
+        machine, job, header = self.header(walltime="72:00:00")
+        self.assertEqual(self.walltime_lines(header), ["#PBS -l walltime=72:00:00"])
+        self.assertEqual(self.fake.counter("qstat_Q_calls"), 0)
+        self.assertEqual(self.fake.counter("qstat_B_calls"), 0)
+
+    def test_default_is_the_queue_maximum(self):
+        self.fake.set("queue_max_walltime", "168:00:00")
+        self.fake.set("server_max_walltime", "999:00:00")
+        machine, job, header = self.header()
+        self.assertEqual(self.walltime_lines(header), ["#PBS -l walltime=168:00:00"])
+        # the job's own queue was asked
+        self.assertEqual(
+            (self.fake.state / "qstat_Q_queue").read_text().strip(), "gpu-queue"
+        )
+
+    def test_server_maximum_when_the_queue_has_none(self):
+        self.fake.set("server_max_walltime", "240:00:00")
+        machine, job, header = self.header()
+        self.assertEqual(self.walltime_lines(header), ["#PBS -l walltime=240:00:00"])
+
+    def test_no_limit_anywhere_asks_for_the_unlimited_walltime(self):
+        # the lab clusters: a 1 h default, no maximum
+        machine, job, header = self.header()
+        self.assertEqual(
+            self.walltime_lines(header), [f"#PBS -l walltime={UNLIMITED_WALLTIME}"]
+        )
+
+    def test_default_queue_is_asked_when_no_queue_is_named(self):
+        self.fake.set("default_queue", "batch")
+        self.fake.set("queue_max_walltime", "48:00:00")
+        machine = self.make_machine()
+        job = self.make_job(machine, "noq", queue_name="")
+        header = machine.gen_script_header(job)
+        self.assertIn("#PBS -l walltime=48:00:00", header)
+        self.assertEqual(
+            (self.fake.state / "qstat_Q_queue").read_text().strip(), "batch"
+        )
+
+    def test_queue_limit_is_asked_once_per_machine(self):
+        self.fake.set("queue_max_walltime", "168:00:00")
+        machine = self.make_machine()
+        for tag in ("one", "two", "three"):
+            machine.gen_script_header(self.make_job(machine, tag))
+        self.assertEqual(self.fake.counter("qstat_Q_calls"), 1)
+        self.assertEqual(self.fake.counter("qstat_B_calls"), 1)
+
+    def test_template_walltime_is_left_alone(self):
+        template = (
+            "#!/bin/bash -l\n#PBS -l nodes=1:ppn={cpu_per_node},walltime=12:00:00\n"
+            "#PBS -j oe\n"
+        )
+        machine, job, header = self.header(template=template)
+        self.assertEqual(
+            self.walltime_lines(header),
+            ["#PBS -l nodes=1:ppn=4,walltime=12:00:00"],
+        )
+        self.assertEqual(self.fake.counter("qstat_Q_calls"), 0)
+
+    def test_template_without_walltime_gets_one_after_its_pbs_lines(self):
+        template = "#!/bin/bash -l\n#PBS -l nodes=1:ppn={cpu_per_node}\n#PBS -j oe\n"
+        machine, job, header = self.header(template=template, walltime="10:00:00")
+        lines = header.splitlines()
+        self.assertEqual(
+            lines[:4],
+            [
+                "#!/bin/bash -l",
+                "#PBS -l nodes=1:ppn=4",
+                "#PBS -j oe",
+                "#PBS -l walltime=10:00:00",
+            ],
+        )
+
+    def test_walltime_in_both_places_is_an_error(self):
+        template = "#!/bin/bash -l\n#PBS -l walltime=12:00:00\n"
+        with self.assertRaises(ValueError) as ctx:
+            self.header(template=template, walltime="72:00:00")
+        self.assertIn("keep one of them", str(ctx.exception))
+
+    def test_bad_walltime_is_an_error(self):
+        with self.assertRaises(ValueError):
+            self.header(walltime="three days")
+
+    def test_failed_queue_query_raises_and_nothing_is_submitted(self):
+        (self.fake.state / "qstat_B_fail").touch()
+        machine = self.make_machine()
+        job = self.make_job(machine, "fail")
+        with self.assertRaises(RuntimeError) as ctx:
+            machine.do_submit(job)
+        self.assertIn("walltime limit", str(ctx.exception))
+        self.assertEqual(self.fake.counter("qsub_calls"), 0)
+        self.assertEqual(self.fake.counter("qstat_B_calls"), machine.retry_attempts)
+
+    def test_submitted_script_carries_the_walltime(self):
+        machine = self.make_machine()
+        job = self.make_job(machine, "sub", kwargs={"walltime": "72:00:00"})
+        machine.do_submit(job)
+        script = Path(machine.context.remote_root) / job.script_file_name
+        self.assertIn("#PBS -l walltime=72:00:00", script.read_text())
 
 
 if __name__ == "__main__":

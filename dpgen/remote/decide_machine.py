@@ -5,6 +5,7 @@ import re
 from dpdispatcher import Machine, Resources
 
 from dpgen import dlog
+from dpgen.dispatcher.torque import WALLTIME_FORMAT
 
 # Stages for which a stage of machine.json may be given as a pool, i.e. a
 # list of two or more machine entries; only `dpgen run` enables them.  In
@@ -285,6 +286,19 @@ def _check_pool(stage, entries, stage_options):
             if not isinstance(cvasp, bool):
                 raise bad(
                     f"'resources' key 'cvasp' should be true or false, got {cvasp!r}"
+                )
+        # the walltime every job asks for is a TorqueTolerant setting
+        walltime = (resources_dict.get("kwargs") or {}).get("walltime")
+        if walltime is not None:
+            if machine_dict["batch_type"] != "TorqueTolerant":
+                raise bad(
+                    "'resources' kwargs 'walltime' is read only by batch_type "
+                    f"TorqueTolerant, not {machine_dict['batch_type']!r}"
+                )
+            if not isinstance(walltime, str) or not WALLTIME_FORMAT.match(walltime):
+                raise bad(
+                    f"'resources' kwargs 'walltime' should look like 72:00:00 "
+                    f"([[HH:]MM:]SS), got {walltime!r}"
                 )
         resources_dict["batch_type"] = machine_dict["batch_type"]
         try:

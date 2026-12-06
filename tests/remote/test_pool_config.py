@@ -422,6 +422,50 @@ class TestPoolStrictChecks(unittest.TestCase):
             "cvasp",
         )
 
+    def test_walltime_for_torque_tolerant_is_allowed(self):
+        entry = shell_entry(
+            machine={**shell_entry()["machine"], "batch_type": "TorqueTolerant"},
+            resources={
+                "number_node": 1,
+                "cpu_per_node": 4,
+                "group_size": 1,
+                "kwargs": {"walltime": "72:00:00"},
+            },
+        )
+        converted = convert_mdata({"fp": [entry, entry]}, pool_stages=POOL_STAGES)
+        entries = converted["dispatch_pools"]["fp"]["entries"]
+        self.assertEqual(entries[0]["resources"]["kwargs"]["walltime"], "72:00:00")
+
+    def test_walltime_needs_torque_tolerant(self):
+        self.assertBad(
+            shell_entry(
+                resources={
+                    "number_node": 1,
+                    "cpu_per_node": 4,
+                    "group_size": 1,
+                    "kwargs": {"walltime": "72:00:00"},
+                }
+            ),
+            "entry 'entry1'",
+            "walltime",
+            "TorqueTolerant",
+        )
+
+    def test_walltime_format_is_checked(self):
+        self.assertBad(
+            shell_entry(
+                machine={**shell_entry()["machine"], "batch_type": "TorqueTolerant"},
+                resources={
+                    "number_node": 1,
+                    "cpu_per_node": 4,
+                    "group_size": 1,
+                    "kwargs": {"walltime": "3 days"},
+                },
+            ),
+            "entry 'entry1'",
+            "72:00:00",
+        )
+
     def test_unknown_key_in_machine(self):
         self.assertBad(
             shell_entry(machine={**shell_entry()["machine"], "hostnme": "cluster-a"}),

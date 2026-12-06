@@ -11,7 +11,12 @@ except for three points:
 * a failed ``qstat`` that does not say the job is gone is a transient
   scheduler error and is retried;
 * a failed ``qsub`` first checks whether the job was accepted after all,
-  so a retry never runs the same job twice.
+  so a retry never runs the same job twice;
+* every job asks for a walltime: ``resources.kwargs.walltime`` when given,
+  else the queue's ``resources_max.walltime``, else the server's, else
+  ``UNLIMITED_WALLTIME``.  A Torque queue with ``resources_default.walltime``
+  set (one hour on some clusters) would otherwise kill longer jobs.  A
+  header template that already requests a walltime is left as it is.
 
 Importing this module registers the class with dpdispatcher, which makes
 ``"batch_type": "TorqueTolerant"`` available in machine.json; dpgen does
@@ -19,9 +24,11 @@ that import, so ``import dpgen`` is enough.
 """
 
 import posixpath
+import re
 import shlex
 import time
 
+from dargs import Argument
 from dpdispatcher.machines.pbs import Torque
 from dpdispatcher.utils.job_status import JobStatus
 
@@ -31,6 +38,17 @@ from dpgen import dlog
 # dpdispatcher's parser maps Q and H to waiting but leaves these three
 # to "unknown".
 _EXTRA_WAITING_STATES = ("W", "T", "S")
+
+# what a job asks for when neither its resources nor its queue or server
+# name a walltime limit: in effect no limit, as the lab's own scripts ask
+UNLIMITED_WALLTIME = "5000000:00:00"
+
+# Torque's [[HH:]MM:]SS form (seconds alone included), days allowed too
+WALLTIME_FORMAT = re.compile(r"^\d+(:\d+){0,3}$")
+
+# a header line that already requests a walltime, alone or among other
+# resources (#PBS -l walltime=..., #PBS -l nodes=1:ppn=8,walltime=...)
+_WALLTIME_DIRECTIVE = re.compile(r"^#PBS\s+-l\s+.*\bwalltime=", re.MULTILINE)
 
 
 class SubmitUncertain(RuntimeError):
@@ -53,6 +71,115 @@ class TorqueTolerant(Torque):
     # defaults (3 tries, 30 s apart).
     retry_attempts = 3
     retry_pause = 30.0
+
+    @classmethod
+    def resources_subfields(cls) -> list:
+        """``resources.kwargs.walltime``: the walltime every job asks for."""
+        doc_walltime = (
+            "Walltime every job of this machine asks for, as Torque writes "
+            "it ([[HH:]MM:]SS, e.g. 72:00:00). When it is not given, the "
+            "queue's resources_max.walltime is used, else the server's, else "
+            f"{UNLIMITED_WALLTIME}; a header template that already requests "
+            "a walltime is left as it is."
+        )
+        return [
+            Argument(
+                "kwargs",
+                dict,
+                [Argument("walltime", str, optional=True, doc=doc_walltime)],
+                optional=True,
+                doc="TorqueTolerant-specific extra arguments.",
+            )
+        ]
+
+    def gen_script_header(self, job) -> str:
+        """Torque's header with a walltime request (see the module doc).
+
+        The line goes right after the header's last ``#PBS`` line, so a
+        header template keeps its own order.  A walltime both in the
+        resources and in the header template is an error: which one the
+        scheduler would honour is not obvious.
+        """
+        header = super().gen_script_header(job)
+        walltime = (job.resources.kwargs or {}).get("walltime")
+        if _WALLTIME_DIRECTIVE.search(header):
+            if walltime is not None:
+                raise ValueError(
+                    f"walltime {walltime!r} is set in the resources, but the "
+                    "header template requests a walltime too; keep one of them"
+                )
+            return header
+        if walltime is None:
+            walltime = self._default_walltime(job.resources.queue_name)
+        elif not WALLTIME_FORMAT.match(str(walltime)):
+            raise ValueError(
+                f"walltime {walltime!r} is not a Torque walltime ([[HH:]MM:]SS)"
+            )
+        return self._add_directive(header, f"#PBS -l walltime={walltime}")
+
+    @staticmethod
+    def _add_directive(header, line):
+        """Insert ``line`` after the header's last #PBS line, or after
+        its shebang when it has none.
+        """
+        lines = header.split("\n")
+        where = None
+        for index, text in enumerate(lines):
+            if text.startswith("#PBS"):
+                where = index + 1
+        if where is None:
+            where = next(
+                (i + 1 for i, text in enumerate(lines) if text.startswith("#!")), 0
+            )
+        lines.insert(where, line)
+        return "\n".join(lines)
+
+    def _default_walltime(self, queue_name):
+        """The longest walltime the job's queue allows, asked once per queue.
+
+        The queue is the resources' queue_name, else the server's
+        default_queue.  The queue's resources_max.walltime wins, then the
+        server's; with neither, the queue has no limit and the job asks
+        for UNLIMITED_WALLTIME.  A failed query raises: without it the
+        job would run under the queue's default walltime, which can be
+        much shorter than the run.
+        """
+        cache = self.__dict__.setdefault("_walltime_by_queue", {})
+        if queue_name in cache:
+            return cache[queue_name]
+        server = self._query_fields("qstat -B -f")
+        queue = queue_name or server.get("default_queue", "")
+        limits = (
+            self._query_fields("qstat -Q -f " + shlex.quote(queue)) if queue else {}
+        )
+        walltime = (
+            limits.get("resources_max.walltime")
+            or server.get("resources_max.walltime")
+            or UNLIMITED_WALLTIME
+        )
+        dlog.info(
+            f"TorqueTolerant: jobs in queue {queue or '(default)'} ask for "
+            f"walltime {walltime} (the longest the queue allows; set "
+            "resources kwargs walltime to choose another)"
+        )
+        cache[queue_name] = walltime
+        return walltime
+
+    def _query_fields(self, command):
+        """``qstat -B/-Q -f`` as {key: value}, retried like a status check."""
+        ret, err_str = None, ""
+        for attempt in range(self.retry_attempts):
+            if attempt:
+                time.sleep(self.retry_pause)
+            ret, stdin, stdout, stderr = self.context.block_call(command)
+            err_str = stderr.read().decode("utf-8")
+            if ret == 0:
+                return self._parse_qstat_f(stdout.read().decode("utf-8"))
+        raise RuntimeError(
+            f"could not read the queue's walltime limit with {command}: "
+            f"{err_str} return code {ret}; set resources kwargs walltime to "
+            "skip this query"
+        )
 
     def check_status(self, job) -> JobStatus:
         """``qstat -l``, retrying transient errors (rule 3).
