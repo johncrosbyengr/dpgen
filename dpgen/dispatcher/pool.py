@@ -76,6 +76,7 @@ except ImportError:  # paramiko comes with dpdispatcher; be safe anyway
     _SSHException = None
 
 from dpgen import dlog
+from dpgen.dispatcher.pilot import Pilot, check_pilot_block  # noqa: F401
 
 # Environment variable naming the batch inside its job scripts.  It carries
 # no meaning for the tasks; it makes every batch of the stage a distinct
@@ -169,6 +170,7 @@ def run_stage_on_pool(
     outlog: str | None = None,
     errlog: str | None = None,
     task_check: Callable[[str], bool] | None = None,
+    pilots=None,
 ) -> dict:
     """Run one stage's tasks on a pool of machines; return per-entry stats.
 
@@ -205,6 +207,11 @@ def run_stage_on_pool(
         task_check(task) -> bool; an extra per-task check that must return
         True for the task to count as finished.  P7a passes the stage's
         own completeness checks here.
+    pilots : dpgen.dispatcher.pilot.PilotManager, optional
+        The pilot manager of ``dpgen run``; needed when an entry has a
+        "pilot" block.  Such an entry runs its batches through its
+        pilots (batch type Pilot): it gets work only while some of its
+        pilots run, at most their slots x group_size tasks per batch.
 
     Returns
     -------
@@ -242,6 +249,7 @@ def run_stage_on_pool(
         outlog=outlog,
         errlog=errlog,
         task_check=task_check,
+        pilots=pilots,
     ).run(tasks)
 
 
@@ -258,6 +266,7 @@ class _Entry:
     group_size: int
     accept: dict = field(default_factory=dict)
     machine: Any = field(default=None, repr=False)
+    pilot: dict | None = None  # the entry's checked "pilot" block, if any
 
 
 @dataclass
@@ -307,7 +316,9 @@ class _PoolDispatcher:
         outlog=None,
         errlog=None,
         task_check=None,
+        pilots=None,
     ):
+        self.pilots = pilots
         if not isinstance(pool, dict) or not pool.get("entries"):
             raise ValueError(
                 "pool should be the checked pool of the stage, with a "
@@ -410,6 +421,14 @@ class _PoolDispatcher:
                 f"pool entry '{name}' group_size should be an integer >= 1 for a "
                 f"pool (a batch holds max_jobs x group_size tasks), got {group_size!r}"
             )
+        pilot = entry.get("pilot")
+        if pilot is not None:
+            pilot = check_pilot_block(pilot)
+            if self.pilots is None or str(name) not in self.pilots:
+                raise ValueError(
+                    f"pool entry '{name}' has a 'pilot' block, but no pilot "
+                    "manager runs its pilots; pilots work under `dpgen run` only"
+                )
         return _Entry(
             index=pos,
             name=str(name),
@@ -419,6 +438,7 @@ class _PoolDispatcher:
             max_jobs=max_jobs,
             group_size=group_size,
             accept=_checked_accept(name, entry.get("accept", {})),
+            pilot=pilot,
         )
 
     # ------------------------------------------------------------------ run
@@ -459,7 +479,7 @@ class _PoolDispatcher:
         # record has for it wait for that (P4b rule 7)
         for entry in self.entries:
             try:
-                entry.machine = Machine.load_from_dict(self._machine_dict(entry))
+                entry.machine = self._load_machine(entry)
             except Exception as e:
                 if not _connection_error(e):
                     # a setup that fails for any other reason fails again on
@@ -552,7 +572,7 @@ class _PoolDispatcher:
                 continue
             if not self._ready(entry):
                 continue
-            capacity = entry.max_jobs * entry.group_size
+            capacity = self._capacity(entry)
             batch_tasks = self._take_tasks(entry, queue, capacity, relaxed)
             if not batch_tasks:
                 continue
@@ -721,6 +741,7 @@ class _PoolDispatcher:
             self._active[entry.name]
             and entry.machine is not None
             and self._retry_at[entry.name] is None
+            and (entry.pilot is None or self.pilots.ready_slots(entry.name) > 0)
         )
 
     def _has_ready_for(self, queue) -> bool:
@@ -766,6 +787,28 @@ class _PoolDispatcher:
         machine_dict.setdefault("retry_count", 0)
         machine_dict["local_root"] = self.stage_dir
         return machine_dict
+
+    def _load_machine(self, entry):
+        """Build the entry's machine; a pilot entry's runs its batches
+        through the pilots' shared folder (batch type Pilot) over the
+        entry's own connection.
+        """
+        machine_dict = self._machine_dict(entry)
+        if entry.pilot is None:
+            return Machine.load_from_dict(machine_dict)
+        machine_dict["batch_type"] = "Pilot"
+        machine = Machine.load_from_dict(machine_dict)
+        machine.pilot_dir = self.pilots.shared_dir(entry.name)
+        machine.dead_after = self.pilots.dead_after
+        return machine
+
+    def _capacity(self, entry) -> int:
+        """Tasks of one batch: max_jobs x group_size, or for a pilot entry
+        the slots of its running pilots x group_size.
+        """
+        if entry.pilot is None:
+            return entry.max_jobs * entry.group_size
+        return self.pilots.ready_slots(entry.name) * entry.group_size
 
     @staticmethod
     def _error_text(error) -> str:
@@ -848,7 +891,7 @@ class _PoolDispatcher:
         """
         self._close_machine(entry)
         try:
-            entry.machine = Machine.load_from_dict(self._machine_dict(entry))
+            entry.machine = self._load_machine(entry)
         except Exception as e:
             self._entry_trouble(entry, None, e)
             return

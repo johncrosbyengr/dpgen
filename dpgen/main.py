@@ -112,6 +112,29 @@ def main_parser() -> argparse.ArgumentParser:
     parser_run.add_argument("-d", "--debug", action="store_true", help="log debug info")
     parser_run.set_defaults(func=gen_run)
 
+    # run's pilot jobs
+    parser_pilots = subparsers.add_parser(
+        "pilots",
+        help="Release, resume or list the pilot jobs of a running `dpgen run`.",
+    )
+    parser_pilots.add_argument(
+        "ACTION",
+        choices=["release", "resume", "status"],
+        help="release: the entry's pilots finish their jobs and exit, and get "
+        "no replacement; resume: undo a release; status: list the pilots",
+    )
+    parser_pilots.add_argument(
+        "ENTRY", type=str, nargs="?", help="the fp pool entry (release, resume)"
+    )
+    parser_pilots.add_argument(
+        "-d",
+        "--run-dir",
+        type=str,
+        default=".",
+        help="the folder `dpgen run` works in (default: current folder)",
+    )
+    parser_pilots.set_defaults(func=pilots_command)
+
     # run/report
     parser_rr = subparsers.add_parser(
         "run/report",
@@ -231,6 +254,43 @@ def main_parser() -> argparse.ArgumentParser:
     )
     parser_gui.set_defaults(func=start_dpgui)
     return parser
+
+
+def pilots_command(args):
+    """`dpgen pilots release|resume|status`: requests to the pilot manager
+    of the `dpgen run` working in --run-dir; it acts on them within one
+    pilot_heartbeat.
+    """
+    import json
+    import os
+
+    from dpgen.dispatcher.pilot import PILOTS_DIR, RECORD_NAME, request_release
+
+    record_path = os.path.join(args.run_dir, PILOTS_DIR, RECORD_NAME)
+    if not os.path.exists(record_path):
+        sys.exit(f"no pilot record in {os.path.abspath(args.run_dir)}")
+    with open(record_path) as fp:
+        record = json.load(fp)
+    entries = record.get("entries", {})
+    if args.ACTION == "status":
+        if record.get("stopped"):
+            print("the run ended; its pilots were stopped")
+        for name, entry in sorted(entries.items()):
+            state = "released" if entry.get("released") else "active"
+            pilots = ", ".join(
+                f"{p['id']} (job {p.get('job_id') or '?'})" for p in entry["pilots"]
+            )
+            print(f"{name}: {state}; pilots: {pilots or 'none'}")
+        return
+    if args.ENTRY not in entries:
+        sys.exit(
+            f"no pilot entry {args.ENTRY!r}; pilot entries: {', '.join(sorted(entries))}"
+        )
+    request_release(args.run_dir, args.ENTRY, args.ACTION == "release")
+    print(
+        f"{args.ACTION} of entry {args.ENTRY!r} requested; dpgen acts on it "
+        "within one pilot_heartbeat"
+    )
 
 
 def main():

@@ -5,6 +5,7 @@ import re
 from dpdispatcher import Machine, Resources
 
 from dpgen import dlog
+from dpgen.dispatcher.pilot import check_pilot_block
 from dpgen.dispatcher.torque import WALLTIME_FORMAT
 
 # Stages for which a stage of machine.json may be given as a pool, i.e. a
@@ -22,7 +23,7 @@ _ENTRY_BASE_FIELDS = (
     "user_backward_files",
     "group_size",
 )
-_ENTRY_POOL_FIELDS = ("name", "max_jobs", "accept")
+_ENTRY_POOL_FIELDS = ("name", "max_jobs", "accept", "pilot")
 _ENTRY_FIELDS = _ENTRY_BASE_FIELDS + _ENTRY_POOL_FIELDS
 
 # Stage-wide dispatch options, from the top-level "dispatch" object of
@@ -33,6 +34,11 @@ _DISPATCH_DEFAULTS = {
     "disable_after": 2,
     "check_interval": 30,
     "unreachable_timeout": 7200,
+    # pilots (entries with a "pilot" block): seconds between two rounds of
+    # the pilot manager, and how long pilots wait for a silent dpgen
+    # before they free their nodes
+    "pilot_heartbeat": 60,
+    "pilot_head_timeout": 21600,
 }
 
 _ENTRY_NAME_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
@@ -252,6 +258,11 @@ def _check_pool(stage, entries, stage_options):
                 f"({checked_accept['natoms_min']}) is larger than natoms_max "
                 f"({checked_accept['natoms_max']})"
             )
+        if "pilot" in entry:
+            try:
+                check_pilot_block(entry["pilot"])
+            except ValueError as e:
+                raise bad(str(e)) from e
         if "group_size" in entry and not _is_int(entry["group_size"]):
             raise bad(
                 f"field 'group_size' should be an integer, got {entry['group_size']!r}"

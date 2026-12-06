@@ -36,6 +36,8 @@ from packaging.version import Version
 from dpgen import ROOT_PATH, SHORT_CMD, dlog
 from dpgen.auto_test.lib.vasp import make_kspacing_kpoints
 from dpgen.dispatcher.Dispatcher import make_submission
+from dpgen.dispatcher.pilot import active_manager as active_pilot_manager
+from dpgen.dispatcher.pilot import start_pilots
 from dpgen.dispatcher.pool import run_stage_on_pool
 from dpgen.generator.lib.abacus_scf import (
     get_abacus_input_parameters,
@@ -5295,6 +5297,7 @@ def run_fp_inner(
             outlog=log_file,
             errlog=log_file,
             task_check=_fp_task_check(check_fin, os.path.abspath(work_path)),
+            pilots=active_pilot_manager(),
         )
         return
 
@@ -5740,6 +5743,22 @@ def run_iter(param_file, machine_file):
             listener.start()
     # Convert mdata
     mdata = convert_mdata(mdata, pool_stages=POOL_STAGES)
+    # pilot jobs of the fp pool's entries with a "pilot" block: submitted
+    # now, held for the whole run, stopped when it ends.  A run that stops
+    # on an error leaves them, so a restart adopts them; they free their
+    # nodes by themselves after pilot_head_timeout otherwise.
+    pilots = start_pilots(mdata, os.getcwd())
+    try:
+        _run_iter_loop(jdata, mdata)
+    except BaseException:
+        if pilots is not None:
+            pilots.stop(final=False)
+        raise
+    if pilots is not None:
+        pilots.stop(final=True)
+
+
+def _run_iter_loop(jdata, mdata):
     max_tasks = 10000
     numb_task = 9
     record = "record.dpgen"
