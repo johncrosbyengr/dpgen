@@ -508,6 +508,11 @@ class PilotManager:
     def shared_dir(self, name) -> str:
         return self.entries[name].shared_dir
 
+    def is_released(self, name) -> bool:
+        """Whether the entry's pilots were released by hand."""
+        with self._lock:
+            return self.entries[name].released
+
     def ready_slots(self, name) -> int:
         """Slots of this entry's running workers; 0 while it is released."""
         with self._lock:
@@ -580,7 +585,7 @@ class PilotManager:
 
     def _tick_entry(self, entry: _PilotEntry) -> None:
         if entry.control is None:
-            entry.control = self._machine(entry)
+            entry.control = self._control_machine(entry)
         if not entry.prepared:
             self._prepare(entry)
             entry.prepared = True
@@ -609,14 +614,26 @@ class PilotManager:
     # ------------------------------------------------------------- pieces
 
     def _machine(self, entry: _PilotEntry, local_dir: str | None = None):
+        """A pilot's own machine, bound later to that pilot's submission
+        only.  Its context must stay unbound until then: an SSH context
+        that is bound while it already has a remote root moves that
+        folder into the new submission's folder.
+        """
         machine_dict = dict(entry.machine_dict)
         machine_dict["local_root"] = local_dir or entry.local_dir
         machine_dict.setdefault("retry_count", 0)
         os.makedirs(machine_dict["local_root"], exist_ok=True)
-        machine = Machine.load_from_dict(machine_dict)
-        # a context runs its commands in the folder of the submission it
-        # is bound to; the control connection is bound to none, so its
-        # commands run in the entry's remote root (paths are absolute)
+        return Machine.load_from_dict(machine_dict)
+
+    def _control_machine(self, entry: _PilotEntry):
+        """The entry's control connection: commands on the shared folder.
+
+        A context runs its commands in the folder of the submission it
+        is bound to; this one is never bound, so its commands run in the
+        entry's remote root (every path in them is absolute).  It never
+        binds a submission: see :meth:`_machine`.
+        """
+        machine = self._machine(entry)
         context = machine.context
         if not getattr(context, "remote_root", None):
             context.remote_root = context.temp_remote_root
@@ -876,7 +893,7 @@ class PilotManager:
     def _finish_entry(self, entry: _PilotEntry) -> None:
         """The run is over: stop every worker and pilot, remove the folder."""
         if entry.control is None:
-            entry.control = self._machine(entry)
+            entry.control = self._control_machine(entry)
         self._call(
             entry,
             f"mkdir -p {self._q(entry, 'control')} && touch {self._q(entry, 'control/stop')}",

@@ -1505,8 +1505,16 @@ class _PoolDispatcher:
         self._record["finished"].update(finished)
         self._record["rejected"].update(rejected)
         self._record["in_flight"].remove(self._inflight_rec(batch))
+        # a pilot entry released by hand (`dpgen pilots release`) gives back
+        # the jobs it had not started: neither the tasks' nor the entry's
+        # fault, so no attempt, no avoidance and no failure streak
+        released = (
+            bool(unfinished)
+            and entry.pilot is not None
+            and self.pilots.is_released(entry.name)
+        )
         gave_up = []
-        for task in unfinished:
+        for task in [] if released else unfinished:
             attempts[task] += 1  # same dict as self._record["attempts"]
             if attempts[task] >= self.max_attempts:
                 gave_up.append(task)
@@ -1533,6 +1541,13 @@ class _PoolDispatcher:
                 f"in {duration:.1f}s: {len(finished)} tasks"
                 + (f", {len(rejected)} rejected" if rejected else "")
             )
+            return True
+        if released:
+            dlog.info(
+                f"{self.stage}: entry '{entry.name}' is released: batch "
+                f"{batch.label} gives {len(unfinished)} tasks back to the queue"
+            )
+            queue.extendleft(reversed(unfinished))
             return True
 
         stats[entry.name]["failures"] += 1

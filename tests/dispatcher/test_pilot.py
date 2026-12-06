@@ -490,6 +490,19 @@ class TestManager(ManagerTestBase):
         self.assertEqual(manager.entries["a"].next - 1, submitted)
         self.assertEqual(manager.ready_slots("a"), 0)
 
+    def test_pilot_connections_are_left_unbound(self):
+        """Found on a real SSH machine: binding a submission to an SSH
+        context that already has a remote root moves that folder into the
+        submission's.  Only the control connection gets a working folder;
+        a pilot's own connection stays unbound until its submission binds.
+        """
+        manager = PilotManager(self.run_dir, self.pool([self.entry("a")]))
+        entry = manager.entries["a"]
+        pilot_machine = manager._machine(entry, str(self.root / "pilot_local"))
+        self.assertFalse(getattr(pilot_machine.context, "remote_root", None))
+        control = manager._control_machine(entry)
+        self.assertEqual(control.context.remote_root, str(self.root / "remote_a"))
+
     def test_check_pilot_block(self):
         self.assertEqual(check_pilot_block({}), {"slots": 1, "slot_env": []})
         self.assertEqual(
@@ -588,6 +601,74 @@ class TestPoolOnPilots(ManagerTestBase):
         self.assertEqual(runs, dict.fromkeys(tasks, 1))
         self.assertGreater(stats["pil"]["tasks"], 0)
         self.assertGreater(stats["norm"]["tasks"], 0)
+
+    def test_release_mid_stage_counts_against_nobody(self):
+        """Found in the real test: a release cancels the entry's jobs that
+        are still in the inbox.  Those tasks go back to the queue with no
+        attempt counted and no failure against the entry, and run once the
+        entry is resumed.  A stub manager makes the timing exact: the
+        entry is released while its first job waits in the inbox.
+        """
+        stage, tasks = self.make_tasks(1)
+        entry = self.counted(self.entry("rel"), "rel")
+        d = self.shared("rel_shared")
+        (d / "control" / "drain").touch()
+
+        class StubManager:
+            """Released, with one slot until the first batch is judged, as
+            a release lands just after a batch started; then 0 slots while
+            released, as the real manager reports.
+            """
+
+            dead_after = 5
+            state = {"released": True, "judged": False, "resumed": False}
+
+            def __contains__(self, name):
+                return name == "rel"
+
+            def shared_dir(self, name):
+                return str(d)
+
+            def is_released(self, name):
+                self.state["judged"] = True
+                return self.state["released"]
+
+            def ready_slots(self, name):
+                if self.state["resumed"]:
+                    return 1
+                return 0 if self.state["judged"] else 1
+
+        stub = StubManager()
+        test = self
+
+        def resume_later():
+            # the first batch's job was cancelled: resume with a worker
+            wait_for(lambda: stub.state["judged"])
+            (d / "control" / "drain").unlink()
+            test.start_worker(d)
+            stub.state["released"] = False
+            stub.state["resumed"] = True
+
+        threading.Thread(target=resume_later, daemon=True).start()
+        pool = self.pool([entry])
+        pool["disable_after"] = 1  # one counted failure would drop the entry
+        pool["max_attempts"] = 1  # one counted attempt would stop the stage
+        stats = run_stage_on_pool(
+            "fp",
+            tasks,
+            pool,
+            stage,
+            forward_common_files=[],
+            forward_files=["in.txt"],
+            backward_files=["result.out", "slot.txt"],
+            pilots=stub,
+        )
+        self.assertEqual(stats["rel"]["tasks"], 1)
+        self.assertEqual(stats["rel"]["failures"], 0)
+        self.assertEqual(stats["rel"]["batches"], 2)  # the cancelled one, then
+        self.assertEqual(self.runs("rel"), dict.fromkeys(tasks, 1))
+        with open(stage / "dispatch_record.json") as fp:
+            self.assertEqual(json.load(fp)["attempts"], {})
 
     def test_work_waits_for_a_pilot_to_start(self):
         stage, tasks = self.make_tasks(2)
