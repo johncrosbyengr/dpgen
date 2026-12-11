@@ -78,6 +78,11 @@ except ImportError:  # paramiko comes with dpdispatcher; be safe anyway
 from dpgen import dlog
 from dpgen.dispatcher.pilot import Pilot, check_pilot_block  # noqa: F401
 
+# a stage whose queued tasks wait with nothing in flight says why, first
+# after this many seconds, then every WAIT_LOG_EVERY seconds
+WAIT_LOG_FIRST = 60
+WAIT_LOG_EVERY = 600
+
 # Environment variable naming the batch inside its job scripts.  It carries
 # no meaning for the tasks; it makes every batch of the stage a distinct
 # dpdispatcher submission, so a retried batch cannot be mistaken for the
@@ -370,6 +375,11 @@ class _PoolDispatcher:
         self._task_props_cache = {}
         self._unplaceable = set()
         self._stats = {}  # run()'s counters, set when run() starts
+        # since when queued tasks wait with nothing in flight, and when that
+        # was last logged (a stage waiting on released or halted pilot
+        # entries says so, instead of waiting in silence)
+        self._waiting_since = None
+        self._waiting_logged = None
         self._queue = None  # run()'s task queue, set when the loop starts
         self.forward_common_files = list(forward_common_files or [])
         self.forward_files = list(forward_files or [])
@@ -515,8 +525,10 @@ class _PoolDispatcher:
                 elif queue or self._reopen_pending_count():
                     # work waits on paused entries and reconnects: sleep
                     # until the earliest pause ends, not spin (rule 10)
+                    self._note_waiting(queue)
                     time.sleep(self._sleep_seconds())
                 continue
+            self._waiting_since = None
             time.sleep(self._sleep_seconds())
             for batch in list(inflight):
                 entry = self.entries[batch.entry_index]
@@ -801,6 +813,58 @@ class _PoolDispatcher:
         machine.pilot_dir = self.pilots.shared_dir(entry.name)
         machine.dead_after = self.pilots.dead_after
         return machine
+
+    def _note_waiting(self, queue) -> None:
+        """Log, after WAIT_LOG_FIRST s and then every WAIT_LOG_EVERY s,
+        which entries the queued tasks wait for, and why.
+        """
+        now = time.time()
+        if self._waiting_since is None:
+            self._waiting_since, self._waiting_logged = now, None
+        waited = now - self._waiting_since
+        if self._waiting_logged is None:
+            if waited < WAIT_LOG_FIRST:
+                return
+        elif now - self._waiting_logged < WAIT_LOG_EVERY:
+            return
+        self._waiting_logged = now
+        reasons = []
+        for entry in self.entries:
+            if not self._active[entry.name]:
+                continue
+            if not any(self._entry_accepts(entry, task) for task in queue):
+                continue
+            if self._in_trouble(entry):
+                why = "paused after a connection error"
+            elif entry.machine is None:
+                why = "not connected"
+            elif entry.pilot is not None:
+                why = self.pilots.describe(entry.name)
+            else:
+                why = "busy"
+            reasons.append(f"entry '{entry.name}': {why}")
+        dlog.warning(
+            f"{self.stage}: {len(queue)} tasks have waited {waited:.0f} s with "
+            f"nothing running; {'; '.join(reasons) or 'no active entry takes them'}"
+        )
+
+    @staticmethod
+    def _given_back_tasks(entry, submission, unfinished) -> set:
+        """The unfinished tasks whose pilot jobs were given back."""
+        if entry.pilot is None or not unfinished:
+            return set()
+        given_back = getattr(entry.machine, "given_back", None) or {}
+        if not given_back:
+            return set()
+        job_of = {}
+        for job in submission.belonging_jobs:
+            for task_obj in job.job_task_list:
+                job_of[os.path.normpath(task_obj.task_work_path)] = str(job.job_id)
+        return {
+            task
+            for task in unfinished
+            if job_of.get(os.path.normpath(task)) in given_back
+        }
 
     def _capacity(self, entry) -> int:
         """Tasks of one batch: max_jobs x group_size, or for a pilot entry
@@ -1505,16 +1569,15 @@ class _PoolDispatcher:
         self._record["finished"].update(finished)
         self._record["rejected"].update(rejected)
         self._record["in_flight"].remove(self._inflight_rec(batch))
-        # a pilot entry released by hand (`dpgen pilots release`) gives back
-        # the jobs it had not started: neither the tasks' nor the entry's
-        # fault, so no attempt, no avoidance and no failure streak
-        released = (
-            bool(unfinished)
-            and entry.pilot is not None
-            and self.pilots.is_released(entry.name)
-        )
+        # jobs a pilot entry took back undone - released by hand before they
+        # started, or lost with a worker that died - are neither the tasks'
+        # nor the entry's fault: no attempt, no avoidance, no failure streak.
+        # Which jobs those are, the Pilot batch type read from the markers
+        # of the jobs themselves, whatever the entry's state is now
+        given_back = self._given_back_tasks(entry, submission, unfinished)
+        counted = [task for task in unfinished if task not in given_back]
         gave_up = []
-        for task in [] if released else unfinished:
+        for task in counted:
             attempts[task] += 1  # same dict as self._record["attempts"]
             if attempts[task] >= self.max_attempts:
                 gave_up.append(task)
@@ -1542,20 +1605,22 @@ class _PoolDispatcher:
                 + (f", {len(rejected)} rejected" if rejected else "")
             )
             return True
-        if released:
+        if given_back:
             dlog.info(
-                f"{self.stage}: entry '{entry.name}' is released: batch "
-                f"{batch.label} gives {len(unfinished)} tasks back to the queue"
+                f"{self.stage}: entry '{entry.name}' batch {batch.label} gives "
+                f"{len(given_back)} tasks back to the queue (released or lost "
+                "with their pilot; not counted)"
             )
+        if not counted:
             queue.extendleft(reversed(unfinished))
             return True
 
         stats[entry.name]["failures"] += 1
-        for task in unfinished:
+        for task in counted:
             self._avoided.setdefault(task, set()).add(entry.index)
         # the entry's failure streak and its last error; a streak of
         # disable_after failed batches drops it for the rest of the run
-        self._judge_entry(entry, self._batch_error(submission, unfinished))
+        self._judge_entry(entry, self._batch_error(submission, counted))
         dlog.info(
             f"{self.stage}: entry '{entry.name}' batch {batch.label} failed "
             f"in {duration:.1f}s: {len(finished)}/{len(batch.tasks)} tasks finished, "

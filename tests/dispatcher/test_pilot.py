@@ -79,7 +79,15 @@ class PilotTestBase(unittest.TestCase):
 
     # --------------------------------------------------------- the worker
 
-    def shared(self, name="D", slots=1, slot_env=None, head_timeout=600):
+    def shared(
+        self,
+        name="D",
+        slots=1,
+        slot_env=None,
+        head_timeout=600,
+        poll=POLL,
+        kill_grace=2,
+    ):
         d = self.root / name
         for sub in (
             "inbox",
@@ -92,7 +100,8 @@ class PilotTestBase(unittest.TestCase):
         ):
             (d / sub).mkdir(parents=True, exist_ok=True)
         (d / "config").write_text(
-            f"SLOTS={slots}\nPOLL={POLL}\nHEAD_TIMEOUT={head_timeout}\n"
+            f"SLOTS={slots}\nPOLL={poll}\nHEAD_TIMEOUT={head_timeout}\n"
+            f"KILL_GRACE={kill_grace}\n"
         )
         for k, env in enumerate(slot_env or []):
             (d / "slot_env" / str(k)).write_text(
@@ -217,8 +226,87 @@ class TestWorker(PilotTestBase):
         self.start_worker(d)
         beat = d / "workers" / "w1" / "heartbeat"
         self.assertTrue(wait_for(beat.exists))
-        self.assertLessEqual(abs(int(beat.read_text()) - time.time()), 5)
+        self.assertLessEqual(abs(int(beat.read_text().split()[0]) - time.time()), 5)
         self.assertEqual((d / "workers" / "w1" / "slots").read_text().strip(), "1")
+
+    def test_cancel_waits_for_the_whole_job_then_kills_it(self):
+        """Review: the slot was freed while processes of a cancelled job
+        still ran (on a GPU: memory still held).  The next job now starts
+        only once every process of the cancelled one is gone, killed after
+        KILL_GRACE when it ignores TERM.
+        """
+        d = self.shared(kill_grace=2)
+        first = self.job(
+            d,
+            "a_stubborn",
+            "bash -c 'trap \"\" TERM; sleep 60' & echo $! > child.pid; "
+            "trap '' TERM; wait",
+        )
+        second = self.job(d, "b_next", "date +%s.%N > start")
+        self.start_worker(d)
+        self.assertTrue(wait_for(lambda: (first / "child.pid").exists()))
+        cancelled = time.time()
+        (d / "cancel" / "a_stubborn").touch()
+        self.assertTrue(wait_for(lambda: self.done(d, "b_next"), timeout=20))
+        self.assertGreaterEqual(float((second / "start").read_text()), cancelled + 1.5)
+        child = int((first / "child.pid").read_text())
+        self.assertFalse(_alive(child))
+        self.assertEqual(self.done(d, "a_stubborn"), "143")
+
+    def test_shutdown_keeps_a_finished_result(self):
+        """Review: a job that had finished but was not yet filed was filed
+        as killed (143) when its worker stopped, and run again.
+        """
+        d = self.shared(poll=3)
+        self.job(d, "quick", "exit 0")
+        proc = self.start_worker(d)
+        self.assertTrue(wait_for(lambda: list((d / "running").glob(".code.*"))))
+        proc.terminate()
+        proc.wait(timeout=20)
+        self.assertEqual(self.done(d, "quick"), "0")
+
+    def test_leftover_marker_of_the_same_worker_name_is_filed(self):
+        """Review: a scheduler can run a pilot again after a node failure;
+        the job its dead predecessor left in running/ is filed as lost,
+        instead of looking alive for ever under the new heartbeat.
+        """
+        d = self.shared()
+        (d / "running" / "ghost.w1.0").write_text("/nowhere\nrun.sh\n")
+        self.start_worker(d)
+        self.assertTrue(wait_for(lambda: self.done(d, "ghost") is not None))
+        self.assertEqual(self.done(d, "ghost"), "255")
+        self.assertFalse((d / "running" / "ghost.w1.0").exists())
+
+    def test_unreadable_heartbeat_file_does_not_stop_the_worker(self):
+        """Review: one unreadable read of dpgen's heartbeat made the worker
+        give dpgen up and kill its jobs.
+        """
+        d = self.shared(head_timeout=3)
+        head = d / "head_heartbeat"
+        head.write_text("0\n")
+        proc = self.start_worker(d)
+        for i in range(5):  # 1.5 s of a live dpgen
+            head.write_text(f"{i}\n")
+            time.sleep(0.3)
+        head.chmod(0)  # 2 s unreadable: shorter than HEAD_TIMEOUT
+        time.sleep(2.0)
+        head.chmod(0o644)
+        for i in range(5, 10):
+            head.write_text(f"{i}\n")
+            time.sleep(0.3)
+        self.assertIsNone(proc.poll(), "the worker gave dpgen up")
+
+    def test_dpgen_clock_is_never_compared(self):
+        """Review: dpgen's heartbeat came from another machine's clock; a
+        clock a day behind made every worker give dpgen up at once.
+        """
+        d = self.shared(head_timeout=2)
+        head = d / "head_heartbeat"
+        proc = self.start_worker(d)
+        for i in range(12):  # 3.6 s, a day behind and still changing
+            head.write_text(f"{int(time.time()) - 86400 + i}\n")
+            time.sleep(0.3)
+        self.assertIsNone(proc.poll(), "the worker gave dpgen up")
 
 
 def _alive(pid):
@@ -306,8 +394,9 @@ class TestPilotBatchType(PilotTestBase):
         }
         self.assertEqual(by_command["echo ok > out.txt"], "finished")
         self.assertEqual(by_command["exit 4"], "terminated")
-        for job in sub.belonging_jobs:  # the job id is the job's hash
-            self.assertEqual(job.job_id, job.job_hash)
+        for job in sub.belonging_jobs:  # a new id of its own, from its hash
+            self.assertTrue(job.job_id.startswith(job.job_hash[:16]))
+            self.assertNotEqual(job.job_id, job.job_hash)
 
     def test_job_of_a_dead_worker_is_terminated(self):
         d = self.shared()
@@ -358,6 +447,74 @@ class TestPilotBatchType(PilotTestBase):
         self.assertFalse((d / "inbox" / job.job_id).exists())
         self.assertTrue((d / "cancel" / job.job_id).exists())
 
+    def submitted(self, d, commands, dead_after=300):
+        machine = self.machine(d, dead_after=dead_after)
+        sub = self.submission(machine, commands)
+        sub.update_submission_state()
+        sub.upload_jobs()
+        sub.handle_unexpected_submission_state(continue_on_failure=True)
+        return machine, sub
+
+    def test_each_submission_gets_a_new_id(self):
+        """Review: ids were the job hash, the same in every iteration of a
+        run (and every attempt), so an old marker failed a new job.
+        """
+        d = self.shared()
+        machine, sub = self.submitted(d, ["exit 0"])
+        job = sub.belonging_jobs[0]
+        first = job.job_id
+        second = machine.do_submit(job)
+        self.assertNotEqual(first, second)
+        self.assertTrue((d / "inbox" / first).exists())
+        self.assertTrue((d / "inbox" / second).exists())
+
+    def test_a_job_found_nowhere_counts_as_gone_only_after_several_checks(self):
+        """Review: one look that missed a job moving between folders made
+        it terminated, and its task ran again while it still ran.
+        """
+        d = self.shared()
+        machine, sub = self.submitted(d, ["exit 0"])
+        job = sub.belonging_jobs[0]
+        (d / "inbox" / job.job_id).unlink()  # found nowhere from now on
+        states = [machine.check_status(job).name for _ in range(3)]
+        self.assertNotEqual(states[0], "terminated")
+        self.assertNotEqual(states[1], "terminated")
+        self.assertEqual(states[2], "terminated")
+
+    def test_drain_takes_a_waiting_job_back_in_one_move(self):
+        d = self.shared()
+        machine, sub = self.submitted(d, ["exit 0"])
+        job = sub.belonging_jobs[0]
+        (d / "control" / "drain").touch()
+        self.assertEqual(machine.check_status(job).name, "terminated")
+        self.assertEqual(list((d / "inbox").iterdir()), [])
+        self.assertEqual(
+            (d / "given_back" / job.job_id).read_text().strip(), "released"
+        )
+        self.assertEqual(machine.given_back, {job.job_id: "released"})
+
+    def test_a_worker_is_judged_by_its_heartbeat_changing_not_by_clocks(self):
+        """Review: a worker's heartbeat was compared with this machine's
+        clock; a node clock off by minutes made every job terminated.  Now a
+        changing heartbeat is alive whatever its value, and one that stays
+        the same for dead_after is lost: the job is given back and its
+        worker, should it wake up, told to stop it.
+        """
+        d = self.shared()
+        machine, sub = self.submitted(d, ["exit 0"], dead_after=1)
+        job = sub.belonging_jobs[0]
+        os.rename(d / "inbox" / job.job_id, d / "running" / f"{job.job_id}.wx.0")
+        beat = d / "workers" / "wx"
+        beat.mkdir()
+        for i in range(6):  # 1.8 s of a node clock a day behind, changing
+            (beat / "heartbeat").write_text(f"{int(time.time()) - 86400 + i} {i}\n")
+            self.assertEqual(machine.check_status(job).name, "running")
+            time.sleep(0.3)
+        time.sleep(1.3)  # now it stays the same
+        self.assertEqual(machine.check_status(job).name, "terminated")
+        self.assertEqual(machine.given_back, {job.job_id: "lost"})
+        self.assertTrue((d / "cancel" / job.job_id).exists())
+
 
 class ManagerTestBase(PilotTestBase):
     """A PilotManager over local Shell machines."""
@@ -406,10 +563,16 @@ class ManagerTestBase(PilotTestBase):
             "pilot_head_timeout": 600,
         }
 
-    def manager(self, entries):
-        manager = PilotManager(
-            self.run_dir, self.pool(entries), poll=POLL, dead_after=5
-        )
+    def manager(self, entries, **options):
+        options = {
+            "poll": POLL,
+            "dead_after": 5,
+            "kill_grace": 2,
+            "start_timeout": 600,
+            "stop_timeout": 10,
+            **options,
+        }
+        manager = PilotManager(self.run_dir, self.pool(entries), **options)
         manager.start()
         self.managers.append(manager)
         return manager
@@ -520,6 +683,182 @@ class TestManager(ManagerTestBase):
                 check_pilot_block(bad)
             self.assertIn(needle, str(ctx.exception))
 
+    def stop_new_workers(self, name, until):
+        """Stop each new worker of the entry as soon as it beats (a pilot
+        that dies right after starting), until `until()` holds.
+        """
+
+        def run():
+            stopped = set()
+            while not until():
+                folder = self.d(name) / "workers"
+                for w in folder.glob("*/heartbeat") if folder.exists() else []:
+                    wid = w.parent.name
+                    if wid not in stopped:
+                        (self.d(name) / "control" / f"stop.{wid}").touch()
+                        stopped.add(wid)
+                time.sleep(0.05)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def test_a_worker_no_pilot_owns_is_drained(self):
+        """Review: pilots the manager lost track of (an uncertain submit, a
+        failed adoption) kept running and taking jobs; their workers are now
+        drained and never counted.
+        """
+        manager = self.manager([self.entry("a")])
+        self.assertTrue(wait_for(lambda: manager.ready_slots("a") == 1))
+        stranger = self.start_worker(self.d("a"), "x0001")
+        self.assertTrue(
+            wait_for(lambda: (self.d("a") / "control" / "drain.x0001").exists())
+        )
+        stranger.wait(timeout=10)
+        exited = self.d("a") / "workers" / "x0001" / "exited"
+        self.assertEqual(exited.read_text().strip(), "drained")
+        time.sleep(3 * HEARTBEAT)
+        self.assertEqual(manager.ready_slots("a"), 1)
+
+    def test_a_stop_file_left_by_an_earlier_run_is_cleared(self):
+        """Review: an interrupted final stop left control/stop; every new
+        pilot then exited at once, and was resubmitted for ever.
+        """
+        entry = self.entry("a")
+        (self.d("a") / "control").mkdir(parents=True)
+        (self.d("a") / "control" / "stop").touch()
+        manager = self.manager([entry])
+        self.assertTrue(wait_for(lambda: manager.ready_slots("a") == 1))
+        time.sleep(3 * HEARTBEAT)
+        self.assertEqual(manager.entries["a"].next, 2)  # one pilot, never replaced
+
+    def test_failed_submissions_halt_the_entry_and_resume_retries(self):
+        """Review: a qsub that always fails was retried every round for
+        ever; three in a row now halt the entry, and `dpgen pilots resume`
+        (which did nothing for a halt) tries again.
+        """
+        real = pilot_module.Machine
+        tries = []
+
+        class FailingSubmit:
+            @staticmethod
+            def load_from_dict(machine_dict):
+                machine = real.load_from_dict(machine_dict)
+
+                def refuse(job):
+                    tries.append(1)
+                    raise RuntimeError("qsub: Bad UID for job execution")
+
+                machine.do_submit = refuse
+                return machine
+
+        pilot_module.Machine = FailingSubmit
+        try:
+            manager = self.manager([self.entry("a")])
+            self.assertTrue(wait_for(lambda: manager.entries["a"].halted))
+            time.sleep(3 * HEARTBEAT)
+            self.assertEqual(len(tries), 3)
+            self.assertIn("halted", manager.describe("a"))
+        finally:
+            pilot_module.Machine = real
+        request_release(self.run_dir, "a", False)  # `dpgen pilots resume`
+        self.assertTrue(wait_for(lambda: manager.ready_slots("a") == 1))
+        self.assertFalse(manager.entries["a"].halted)
+
+    def test_pilots_whose_workers_die_at_once_halt_the_entry(self):
+        """Review: a worker that started and died between two rounds was
+        never counted as a quick end, so a broken setup was resubmitted
+        for ever.
+        """
+        manager = self.manager([self.entry("a")])
+        self.stop_new_workers("a", lambda: manager.entries["a"].halted)
+        self.assertTrue(wait_for(lambda: manager.entries["a"].halted, timeout=30))
+        self.assertEqual(manager.ready_slots("a"), 0)
+
+    def test_a_pilot_whose_worker_never_starts_is_replaced(self):
+        """Review: a pilot job that runs but whose worker never starts (a
+        hung module load) was kept for ever; after start_timeout it is
+        stopped and replaced, and three in a row halt the entry.
+        """
+        manager = self.manager(
+            [self.entry("a", prepend=["exec sleep 600"])], start_timeout=0.5
+        )
+        self.assertTrue(wait_for(lambda: manager.entries["a"].halted, timeout=30))
+        self.assertGreaterEqual(manager.entries["a"].next - 1, 3)
+
+    def test_stop_does_not_wait_for_a_hung_round(self):
+        """Review: stop() joined the manager thread with no bound; a round
+        hung on a dead connection hung dpgen at Ctrl-C or at its end.
+        """
+        manager = self.manager([self.entry("a")], stop_timeout=1)
+        self.assertTrue(wait_for(lambda: manager.ready_slots("a") == 1))
+        manager.tick = lambda: time.sleep(30)  # the next round hangs
+        time.sleep(3 * HEARTBEAT)
+        started = time.time()
+        manager.stop(final=False)
+        self.assertLess(time.time() - started, 5)
+
+    def test_a_pilot_that_ends_unexpectedly_keeps_its_folder(self):
+        """Review: an ended pilot's folder, pilot.log included, was removed
+        while the warning sent the user to read pilot.log.
+        """
+        manager = self.manager([self.entry("a")])
+        self.assertTrue(wait_for(lambda: manager.ready_slots("a") == 1))
+        pilot = manager.entries["a"].pilots["p0001"]
+        folder = self.root / "remote_a" / pilot.submission.submission_hash
+        self.assertTrue(folder.exists())
+        (self.d("a") / "control" / "stop.p0001").touch()
+        self.assertTrue(wait_for(lambda: self.alive_workers("a") == ["p0002"]))
+        self.assertTrue(folder.exists())
+
+    def test_release_is_recorded_before_anything_is_taken_back(self):
+        """Review: the drain file went out before the released flag was
+        set, so the pool could judge a taken-back job as a failure.
+        """
+        manager = self.manager([self.entry("a")])
+        self.assertTrue(wait_for(lambda: manager.ready_slots("a") == 1))
+        seen = []
+        original = manager._call
+
+        def spy(entry, command, machine=None):
+            if "touch" in command and "control/drain" in command:
+                seen.append(entry.released)
+            return original(entry, command, machine)
+
+        manager._call = spy
+        request_release(self.run_dir, "a", True)
+        self.assertTrue(wait_for(lambda: manager.is_released("a")))
+        time.sleep(3 * HEARTBEAT)
+        self.assertTrue(seen)
+        self.assertTrue(all(seen))
+
+    def test_a_final_stop_that_fails_keeps_the_record(self):
+        """Review: the record said "stopped" although stopping failed, so
+        the next run here forgot pilots that still held nodes.
+        """
+        manager = self.manager([self.entry("a")])
+        self.assertTrue(wait_for(lambda: manager.ready_slots("a") == 1))
+
+        def broken(entry, fresh=False):
+            raise RuntimeError("connection lost")
+
+        manager._finish_entry = broken
+        manager.stop(final=True)
+        record = self.record()
+        self.assertFalse(record["stopped"])
+        self.assertEqual([p["id"] for p in record["entries"]["a"]["pilots"]], ["p0001"])
+
+    def test_a_restart_with_fewer_pilots_drains_the_extra_ones(self):
+        """Review: lowering max_jobs before a restart kept every adopted
+        pilot.
+        """
+        first = self.manager([self.entry("a", max_jobs=2)])
+        self.assertTrue(wait_for(lambda: first.ready_slots("a") == 2))
+        first.stop(final=False)
+        second = self.manager([self.entry("a", max_jobs=1)])
+        self.assertTrue(wait_for(lambda: len(self.alive_workers("a")) == 1))
+        self.assertTrue(wait_for(lambda: second.ready_slots("a") == 1))
+        time.sleep(3 * HEARTBEAT)
+        self.assertEqual(second.entries["a"].next, 3)  # nothing new submitted
+
 
 class TestPoolOnPilots(ManagerTestBase):
     """The fp pool runs batches of a pilot entry through its pilots."""
@@ -612,16 +951,18 @@ class TestPoolOnPilots(ManagerTestBase):
         stage, tasks = self.make_tasks(1)
         entry = self.counted(self.entry("rel"), "rel")
         d = self.shared("rel_shared")
+        (d / "given_back").mkdir()
         (d / "control" / "drain").touch()
 
         class StubManager:
-            """Released, with one slot until the first batch is judged, as
-            a release lands just after a batch started; then 0 slots while
-            released, as the real manager reports.
+            """One slot until the entry's first job was taken back (as a
+            release lands just after a batch started), then 0 slots while
+            released, as the real manager reports; is_released says True
+            throughout, so the pool cannot lean on it.
             """
 
             dead_after = 5
-            state = {"released": True, "judged": False, "resumed": False}
+            state = {"resumed": False}
 
             def __contains__(self, name):
                 return name == "rel"
@@ -630,23 +971,25 @@ class TestPoolOnPilots(ManagerTestBase):
                 return str(d)
 
             def is_released(self, name):
-                self.state["judged"] = True
-                return self.state["released"]
+                return True
+
+            def describe(self, name):
+                return "released"
 
             def ready_slots(self, name):
                 if self.state["resumed"]:
                     return 1
-                return 0 if self.state["judged"] else 1
+                return 0 if any((d / "given_back").glob("*")) else 1
 
         stub = StubManager()
         test = self
 
         def resume_later():
-            # the first batch's job was cancelled: resume with a worker
-            wait_for(lambda: stub.state["judged"])
+            # the first batch's job was taken back: resume with a worker
+            wait_for(lambda: any((d / "given_back").glob("*")))
+            time.sleep(0.5)
             (d / "control" / "drain").unlink()
             test.start_worker(d)
-            stub.state["released"] = False
             stub.state["resumed"] = True
 
         threading.Thread(target=resume_later, daemon=True).start()
@@ -689,6 +1032,138 @@ class TestPoolOnPilots(ManagerTestBase):
         with self.assertRaises(ValueError) as ctx:
             run_stage_on_pool("fp", tasks, self.pool([entry]), stage, pilots=None)
         self.assertIn("dpgen run", str(ctx.exception))
+
+    def test_a_job_lost_with_its_pilot_is_given_back(self):
+        """Seen on a real GPU host, and in the review: a task whose pilot died
+        counted as a failure of the entry and an attempt of the task.  Now
+        it is given back: it runs again, uncounted.
+        """
+        stage, tasks = self.make_tasks(1)
+        entry = self.counted(self.entry("lost"), "lost")
+        entry["command"] = "sleep 1; " + entry["command"]
+        manager = self.manager([entry], dead_after=1)
+        self.assertTrue(wait_for(lambda: manager.ready_slots("lost") == 1))
+        d = self.d("lost")
+
+        def kill_worker():
+            # SIGKILL the worker while its job runs: a node that died
+            wait_for(lambda: any((d / "running").glob("*.p0001.*")))
+            out = subprocess.run(
+                ["pgrep", "-f", f"pilot_worker.sh {d} p0001"],
+                capture_output=True,
+                text=True,
+            ).stdout.split()
+            # a node that died takes everything with it: the worker, and its
+            # job's own process group (a group leader the worker started);
+            # the worker's own group is the test runner's, never signalled
+            for pid in out:
+                pid = int(pid)
+                try:
+                    if os.getpgid(pid) == pid:
+                        os.killpg(pid, signal.SIGKILL)
+                    else:
+                        os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    continue
+                killed.append(pid)
+
+        killed = []
+        threading.Thread(target=kill_worker, daemon=True).start()
+        pool = self.pool([entry])
+        pool["max_attempts"] = 1  # one counted attempt would stop the stage
+        pool["disable_after"] = 1  # one counted failure would drop the entry
+        stats = run_stage_on_pool(
+            "fp",
+            tasks,
+            pool,
+            stage,
+            forward_common_files=[],
+            forward_files=["in.txt"],
+            backward_files=["result.out", "slot.txt"],
+            pilots=manager,
+        )
+        self.assertTrue(killed, "the worker was never killed")
+        self.assertEqual(stats["lost"]["tasks"], 1)
+        self.assertEqual(stats["lost"]["failures"], 0)
+        self.assertEqual(stats["lost"]["batches"], 2)  # given back, then run
+        with open(stage / "dispatch_record.json") as fp:
+            self.assertEqual(json.load(fp)["attempts"], {})
+
+    def test_job_ids_never_repeat_across_stages(self):
+        """Review: iteration N+1's batch b0000 had the job id of iteration
+        N's (same task names), so a stale marker failed it.
+        """
+        entry = self.counted(self.entry("ids"), "ids")
+        manager = self.manager([entry])
+        self.assertTrue(wait_for(lambda: manager.ready_slots("ids") == 1))
+        for name in ("stage_one", "stage_two"):
+            stage = self.root / name
+            (stage / "task.000").mkdir(parents=True)
+            (stage / "task.000" / "in.txt").write_text("in\n")
+            self.dispatch(stage, ["task.000"], [entry], manager)
+        done = list((self.d("ids") / "done").iterdir())
+        self.assertEqual(len(done), 2)
+
+    def test_a_stage_waiting_on_a_released_entry_says_so(self):
+        """Review: a stage whose only entry was released or halted waited
+        with no word.  It now logs what it waits for.
+        """
+        from dpgen.dispatcher import pool as pool_module
+
+        stage, tasks = self.make_tasks(1)
+        entry = self.counted(self.entry("quiet"), "quiet")
+        d = self.shared("quiet_shared")
+
+        class Released:
+            dead_after = 5
+            state = {"resumed": False}
+
+            def __contains__(self, name):
+                return name == "quiet"
+
+            def shared_dir(self, name):
+                return str(d)
+
+            def is_released(self, name):
+                return not self.state["resumed"]
+
+            def describe(self, name):
+                return "released (`dpgen pilots resume` takes it back)"
+
+            def ready_slots(self, name):
+                return 1 if self.state["resumed"] else 0
+
+        stub = Released()
+        test = self
+
+        def resume_later():
+            time.sleep(1.5)
+            test.start_worker(d)
+            stub.state["resumed"] = True
+
+        threading.Thread(target=resume_later, daemon=True).start()
+        saved = pool_module.WAIT_LOG_FIRST
+        pool_module.WAIT_LOG_FIRST = 0.3
+        previous = logging.root.manager.disable
+        logging.disable(logging.NOTSET)
+        try:
+            with self.assertLogs("dpgen", level="WARNING") as logs:
+                run_stage_on_pool(
+                    "fp",
+                    tasks,
+                    self.pool([entry]),
+                    stage,
+                    forward_common_files=[],
+                    forward_files=["in.txt"],
+                    backward_files=["result.out", "slot.txt"],
+                    pilots=stub,
+                )
+        finally:
+            pool_module.WAIT_LOG_FIRST = saved
+            logging.disable(previous)
+        joined = "\n".join(logs.output)
+        self.assertIn("nothing running", joined)
+        self.assertIn("entry 'quiet': released", joined)
 
 
 class TestStartPilots(ManagerTestBase):
@@ -760,6 +1235,97 @@ class TestPilotConfig(unittest.TestCase):
             )
         self.assertIn("entry1", str(ctx.exception))
         self.assertIn("slot_env", str(ctx.exception))
+
+    def test_pilot_outside_a_pool_is_an_error(self):
+        """Review: a pilot block on a single-machine fp, a one-entry list,
+        or another stage was silently ignored.
+        """
+        for fp in (self.entry(pilot={}), [self.entry(pilot={})]):
+            with self.assertRaises(ValueError) as ctx:
+                convert_mdata({"fp": fp}, pool_stages=POOL_STAGES)
+            self.assertIn("pool", str(ctx.exception))
+        with self.assertRaises(ValueError) as ctx:
+            convert_mdata(
+                {
+                    "fp": [self.entry(), self.entry()],
+                    "model_devi": [self.entry(pilot={}), self.entry()],
+                },
+                pool_stages=POOL_STAGES,
+            )
+        self.assertIn("model_devi", str(ctx.exception))
+        # other dpgen commands (no pools at all) still read such a file
+        convert_mdata({"fp": self.entry(pilot={})})
+
+    def test_head_timeout_must_leave_room_for_slow_rounds(self):
+        """Review: a pilot_head_timeout close to pilot_heartbeat made
+        workers give dpgen up between two of its rounds.
+        """
+        with self.assertRaises(ValueError) as ctx:
+            convert_mdata(
+                {
+                    "fp": [self.entry(), self.entry()],
+                    "dispatch": {
+                        "fp": {"pilot_heartbeat": 60, "pilot_head_timeout": 120}
+                    },
+                },
+                pool_stages=POOL_STAGES,
+            )
+        self.assertIn("5 times", str(ctx.exception))
+
+
+class TestPilotsCommand(unittest.TestCase):
+    """`dpgen pilots` (dpgen/main.py)."""
+
+    def setUp(self):
+        self.run_dir = Path(tempfile.mkdtemp(prefix="dpgen_pilot_cli_"))
+        (self.run_dir / "pilots").mkdir()
+
+    def tearDown(self):
+        shutil.rmtree(self.run_dir, ignore_errors=True)
+
+    def command(self, action, entry=None, record=None):
+        import argparse
+        import contextlib
+        import io
+
+        from dpgen.main import pilots_command
+
+        if record is not None:
+            (self.run_dir / "pilots" / "pilots.json").write_text(json.dumps(record))
+        out = io.StringIO()
+        args = argparse.Namespace(ACTION=action, ENTRY=entry, run_dir=str(self.run_dir))
+        with contextlib.redirect_stdout(out):
+            pilots_command(args)
+        return out.getvalue()
+
+    def record(self, **entry):
+        return {
+            "stopped": False,
+            "entries": {
+                "a": {"released": False, "halted": False, "pilots": [], **entry}
+            },
+        }
+
+    def test_release_without_an_entry_names_the_entries(self):
+        with self.assertRaises(SystemExit) as ctx:
+            self.command("release", record=self.record())
+        self.assertIn("name the pilot entry", str(ctx.exception.code))
+        self.assertIn("a", str(ctx.exception.code))
+
+    def test_status_shows_a_halted_entry(self):
+        out = self.command("status", record=self.record(halted=True))
+        self.assertIn("a: halted", out)
+
+    def test_resume_leaves_a_resume_request(self):
+        self.command("resume", "a", record=self.record(halted=True))
+        self.assertTrue((self.run_dir / "pilots" / "requests" / "a.resume").exists())
+
+    def test_requests_after_the_run_ended_are_refused(self):
+        record = self.record()
+        record["stopped"] = True
+        with self.assertRaises(SystemExit) as ctx:
+            self.command("release", "a", record=record)
+        self.assertIn("ended", str(ctx.exception.code))
 
 
 if __name__ == "__main__":

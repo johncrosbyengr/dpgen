@@ -100,6 +100,8 @@ def convert_mdata(mdata, task_types=["train", "model_devi", "fp"], pool_stages=(
                         )
             else:
                 raise TypeError(f"mdata/{task_type} should be dict or list!")
+            if pool_stages:
+                _check_pilot_placement(task_type, mdata[task_type], pool_stages)
             for key, item in task_data.items():
                 if "comments" not in key and key not in pool_fields:
                     mdata[task_type + "_" + key] = item
@@ -108,6 +110,26 @@ def convert_mdata(mdata, task_types=["train", "model_devi", "fp"], pool_stages=(
                 group_size = task_data.get("group_size", 1)
             mdata[task_type + "_" + "group_size"] = group_size
     return mdata
+
+
+def _check_pilot_placement(task_type, stage, pool_stages):
+    """Pilots exist only for the entries of a pool of a pooled stage; a
+    "pilot" block anywhere else would be silently ignored, so it stops
+    `dpgen run` here instead.
+    """
+    entries = [stage] if isinstance(stage, dict) else list(stage)
+    if not any(isinstance(entry, dict) and "pilot" in entry for entry in entries):
+        return
+    if task_type not in pool_stages:
+        raise ValueError(
+            f"machine.json stage '{task_type}': a 'pilot' block works only in "
+            f"the entries of a pool of stage {', '.join(pool_stages)}"
+        )
+    if len(entries) < 2:
+        raise ValueError(
+            f"machine.json stage '{task_type}': a 'pilot' block works only in "
+            "a pool, a list of two or more machine entries"
+        )
 
 
 def _check_dispatch_options(dispatch, task_types):
@@ -154,6 +176,15 @@ def _check_dispatch_options(dispatch, task_types):
                     f"should be positive, got {value}"
                 )
             checked[name] = value
+        # workers give dpgen up after pilot_head_timeout without a change of
+        # its heartbeat, which changes once per pilot_heartbeat (plus the
+        # time a round takes): leave room for a few slow rounds
+        if checked["pilot_head_timeout"] < 5 * checked["pilot_heartbeat"]:
+            raise ValueError(
+                f"machine.json 'dispatch' stage '{stage}': pilot_head_timeout "
+                f"({checked['pilot_head_timeout']}) should be at least 5 times "
+                f"pilot_heartbeat ({checked['pilot_heartbeat']})"
+            )
         options[stage] = checked
     return options
 

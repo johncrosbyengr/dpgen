@@ -22,20 +22,26 @@ The pieces:
 The shared folder of an entry, on its machine, next to its batch folders::
 
     <remote_root>/dpgen_pilots_<run id>_<entry>/
-        config            SLOTS, POLL and HEAD_TIMEOUT for the workers
+        config            SLOTS, POLL, HEAD_TIMEOUT, KILL_GRACE for the workers
         slot_env/<k>      variables set for the jobs of slot k
-        head_heartbeat    dpgen's clock, written every heartbeat
+        head_heartbeat    changes every round of the manager
         inbox/<job>       a job waiting: its folder and script, two lines
         running/<job>.<worker>.<slot>   the same, claimed by a worker
         done/<job>        the job's exit code
+        given_back/<job>  a job taken back undone (release, lost worker)
         cancel/<job>      ask the worker running it to stop it
         control/stop      every worker stops its jobs and exits
-        control/stop.<worker>   that worker does
         control/drain     workers take no new jobs and exit when idle
-        workers/<id>/     heartbeat, slots, host, exited (with the reason)
+        control/drain.<worker>   that worker does
+        workers/<id>/     heartbeat, slots, host, started, ended, exited
 
-A worker exits when told to (stop, drain) or when dpgen's heartbeat is
-older than ``pilot_head_timeout``: a dpgen killed outright never leaves
+Every submitted job gets an id of its own (its hash plus a random part),
+so markers of an earlier job (an earlier iteration, an earlier attempt)
+are never read for a later one.  Nobody compares clocks of different
+machines: a heartbeat is alive while its content keeps changing, timed on
+the reader's own clock.  A worker exits when told to (stop, drain), when
+dpgen's heartbeat has not changed for ``pilot_head_timeout`` seconds, or
+when the shared folder is gone: a dpgen killed outright never leaves
 nodes held for longer than that.
 """
 
@@ -47,8 +53,10 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -62,56 +70,104 @@ WORKER_NAME = "pilot_worker.sh"
 # local folder of the pilots, under the folder dpgen run works in
 PILOTS_DIR = "pilots"
 RECORD_NAME = "pilots.json"
-# local requests from `dpgen pilots release/resume`: <entry>.release
+# local requests from `dpgen pilots`: <entry>.release (while it exists the
+# entry is released) and <entry>.resume (one-off: undo a release or a halt)
 REQUESTS_DIR = "requests"
 
 DEFAULT_HEARTBEAT = 60  # s between two rounds of the manager
 DEFAULT_HEAD_TIMEOUT = 21600  # s a worker waits for a silent dpgen
 DEFAULT_POLL = 10  # s between two rounds of a worker
-DEFAULT_DEAD_AFTER = 300  # s without a worker heartbeat: the worker is gone
-# a pilot that ends this soon after it was seen running, or before its
-# worker ever wrote a heartbeat, ended "quickly"; after this many quick
-# ends in a row the entry gets no more pilots (a broken setup would
+DEFAULT_DEAD_AFTER = 300  # s a heartbeat may stay unchanged: then it is gone
+DEFAULT_KILL_GRACE = 30  # s between TERM and KILL of a job being stopped
+DEFAULT_START_TIMEOUT = 1800  # s a running pilot may take to start its worker
+# a pilot whose worker lived less than this (worker clock), or never
+# started, ended "quickly"; after this many quick ends in a row the entry
+# gets no more pilots until `dpgen pilots resume` (a broken setup would
 # otherwise submit pilots for ever)
 QUICK_END = 120
 MAX_QUICK_ENDS = 3
+# checks in a row that find a job in no folder before it counts as gone
+# (a shared file system can show a folder's old contents for a while)
+MISSING_LIMIT = 3
 
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 WORKER_SCRIPT = r"""#!/bin/bash
 # dpgen pilot worker.  Usage: bash pilot_worker.sh SHARED_DIR WORKER_ID
 # Runs the job scripts dpgen drops into SHARED_DIR/inbox, up to SLOTS at a
-# time, until SHARED_DIR/control says stop or drain, or dpgen's heartbeat
-# (SHARED_DIR/head_heartbeat) is older than HEAD_TIMEOUT seconds.
+# time, until SHARED_DIR/control says stop or drain, dpgen's heartbeat
+# (SHARED_DIR/head_heartbeat) has not changed for HEAD_TIMEOUT seconds,
+# or the shared folder is gone.
 D=$1
 ID=$2
 . "$D/config" || exit 2
+: "${KILL_GRACE:=30}"
 W="$D/workers/$ID"
 mkdir -p "$W" "$D/inbox" "$D/running" "$D/done" "$D/cancel" "$D/control" || exit 2
 set -m  # every job in a process group of its own, so it can be stopped whole
 hostname > "$W/host" 2>/dev/null
 echo "$SLOTS" > "$W/slots"
-rm -f "$W/exited"
+rm -f "$W/exited" "$W/ended"
 START=$(date +%s)
+echo "$START" > "$W/started"
 PIDS=()
 JOBS=()
-for ((k = 0; k < SLOTS; k++)); do PIDS[k]=""; JOBS[k]=""; done
+TERM_AT=()
+for ((k = 0; k < SLOTS; k++)); do PIDS[k]=""; JOBS[k]=""; TERM_AT[k]=""; done
+HEAD_LAST=""      # dpgen's heartbeat as last read
+HEAD_SEEN=$START  # when it last changed, by this node's clock
+GONE=0            # rounds in a row the shared folder was missing
+ROUND=0
 
 log() { echo "$(date '+%F %T') worker $ID: $*"; }
 
-finish() {  # slot exit-code
+# job control gives each job a process group whose id is its pid; without
+# it (an odd shell) the job's own pid is all there is to watch and stop
+GROUPS_OK=0
+sleep 5 &
+probe=$!
+if [ "$(ps -o pgid= -p "$probe" 2>/dev/null | tr -d ' ')" = "$probe" ]; then GROUPS_OK=1; fi
+kill "$probe" 2>/dev/null
+wait "$probe" 2>/dev/null
+
+alive() {  # pid: does anything of that job still run?
+    if [ "$GROUPS_OK" = 1 ]; then kill -0 -- "-$1" 2>/dev/null; else kill -0 "$1" 2>/dev/null; fi
+}
+
+signal() {  # pid signal
+    if [ "$GROUPS_OK" = 1 ]; then kill "-$2" -- "-$1" 2>/dev/null; else kill "-$2" "$1" 2>/dev/null; fi
+}
+
+result() {  # job: its exit code once its script returned, else nothing
+    local code
+    [ -f "$D/running/.code.$1" ] || return 0
+    code=$(cat "$D/running/.code.$1" 2>/dev/null)
+    echo "${code:-255}"
+}
+
+file_done() {  # job exit-code: the result, once; an earlier one is kept
+    [ -e "$D/done/$1" ] && return 0
+    echo "$2" > "$D/done/.$1.tmp" && mv -f "$D/done/.$1.tmp" "$D/done/$1"
+}
+
+finish() {  # slot exit-code: file the job's result and free the slot
     local k=$1 code=$2 job=${JOBS[$1]}
-    echo "$code" > "$D/done/.$job.tmp" && mv -f "$D/done/.$job.tmp" "$D/done/$job"
+    file_done "$job" "$code"
     rm -f "$D/running/$job.$ID.$k" "$D/running/.code.$job" "$D/cancel/$job"
     log "job $job (slot $k) ended with exit code $code"
     PIDS[k]=""
     JOBS[k]=""
+    TERM_AT[k]=""
 }
 
-stop_job() {  # slot
-    local pid=${PIDS[$1]}
-    [ -n "$pid" ] || return 0
-    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
+stop_slot() {  # slot now: TERM the job, KILL it after KILL_GRACE
+    local k=$1 now=$2
+    if [ -z "${TERM_AT[k]}" ]; then
+        TERM_AT[k]=$now
+        signal "${PIDS[k]}" TERM
+    elif [ $((now - TERM_AT[k])) -ge "$KILL_GRACE" ]; then
+        signal "${PIDS[k]}" KILL
+    fi
 }
 
 busy() {
@@ -120,17 +176,36 @@ busy() {
     return 1
 }
 
-shutdown() {  # reason
-    local k
+shutdown() {  # reason: stop every job (a finished one keeps its result), exit
+    local k t0 left code
     trap '' TERM INT HUP
     for ((k = 0; k < SLOTS; k++)); do
-        if [ -n "${PIDS[k]}" ]; then
-            stop_job "$k"
-            wait "${PIDS[k]}" 2>/dev/null
-            finish "$k" 143
-        fi
+        [ -n "${PIDS[k]}" ] && signal "${PIDS[k]}" TERM
     done
-    echo "$1" > "$W/exited"
+    t0=$(date +%s)
+    while :; do
+        left=0
+        for ((k = 0; k < SLOTS; k++)); do
+            [ -n "${PIDS[k]}" ] && alive "${PIDS[k]}" && left=1
+        done
+        [ "$left" = 0 ] && break
+        if [ $(($(date +%s) - t0)) -ge "$KILL_GRACE" ]; then
+            for ((k = 0; k < SLOTS; k++)); do
+                [ -n "${PIDS[k]}" ] && signal "${PIDS[k]}" KILL
+            done
+            sleep 1
+            break
+        fi
+        sleep 1
+    done
+    for ((k = 0; k < SLOTS; k++)); do
+        [ -n "${PIDS[k]}" ] || continue
+        wait "${PIDS[k]}" 2>/dev/null
+        code=$(result "${JOBS[k]}")
+        finish "$k" "${code:-143}"
+    done
+    date +%s > "$W/ended" 2>/dev/null
+    echo "$1" > "$W/exited" 2>/dev/null
     log "exits: $1"
     exit 0
 }
@@ -140,6 +215,7 @@ start() {  # slot job
     local k=$1 job=$2 dir script
     { read -r dir; read -r script; } < "$D/running/$job.$ID.$k"
     JOBS[k]=$job
+    TERM_AT[k]=""
     (
         if cd "$dir"; then
             if [ -f "$D/slot_env/$k" ]; then set -a; . "$D/slot_env/$k"; set +a; fi
@@ -154,38 +230,67 @@ start() {  # slot job
     log "job $job (slot $k) started in $dir"
 }
 
-reap() {  # slot
-    local k=$1 job=${JOBS[$1]} pid=${PIDS[$1]} code
-    if [ -f "$D/running/.code.$job" ]; then
-        wait "$pid" 2>/dev/null
-        code=$(cat "$D/running/.code.$job")
-        finish "$k" "${code:-255}"
-    elif ! kill -0 "$pid" 2>/dev/null; then
-        wait "$pid" 2>/dev/null
-        if [ -e "$D/cancel/$job" ]; then finish "$k" 143; else finish "$k" 255; fi
-    elif [ -e "$D/cancel/$job" ]; then
-        stop_job "$k"
+reap() {  # slot now: free the slot once every process of its job is gone
+    local k=$1 now=$2 job=${JOBS[$1]} pid=${PIDS[$1]} code
+    if alive "$pid"; then
+        # cancelled, or the job's script returned and left processes behind
+        if [ -e "$D/cancel/$job" ] || [ -f "$D/running/.code.$job" ]; then
+            stop_slot "$k" "$now"
+        fi
+        return 0
     fi
+    wait "$pid" 2>/dev/null
+    code=$(result "$job")
+    if [ -z "$code" ]; then
+        if [ -e "$D/cancel/$job" ]; then code=143; else code=255; fi
+    fi
+    finish "$k" "$code"
 }
+
+# a job a dead worker of the same name left behind (the scheduler can run
+# the same pilot job again after a node failure) is not ours: file it
+for f in "$D"/running/*."$ID".*; do
+    [ -e "$f" ] || continue
+    b=${f##*/}
+    job=${b%%.*}
+    code=$(result "$job")
+    file_done "$job" "${code:-255}"
+    rm -f "$f" "$D/running/.code.$job"
+    log "job $job was left running by an earlier worker $ID: filed as ${code:-255}"
+done
 
 log "starts on $(hostname) with $SLOTS slots"
 while :; do
-    # the shared folder is gone (dpgen ended the run): nothing left to do
-    [ -d "$D/control" ] || exit 0
+    if [ -d "$D/control" ]; then
+        GONE=0
+    else
+        # the shared folder is gone (dpgen ended the run), or the file
+        # system hiccuped: only a folder missing three rounds in a row ends
+        GONE=$((GONE + 1))
+        [ "$GONE" -ge 3 ] && shutdown "shared folder gone"
+        sleep "$POLL"
+        continue
+    fi
     now=$(date +%s)
-    echo "$now" > "$W/.heartbeat.tmp" && mv -f "$W/.heartbeat.tmp" "$W/heartbeat"
+    ROUND=$((ROUND + 1))
+    echo "$now $ROUND" > "$W/.heartbeat.tmp" && mv -f "$W/.heartbeat.tmp" "$W/heartbeat"
     for ((k = 0; k < SLOTS; k++)); do
-        [ -n "${PIDS[k]}" ] && reap "$k"
+        [ -n "${PIDS[k]}" ] && reap "$k" "$now"
     done
     if [ -e "$D/control/stop" ] || [ -e "$D/control/stop.$ID" ]; then
         shutdown stopped
     fi
+    # dpgen is alive while its heartbeat keeps changing; a file that cannot
+    # be read this round changes nothing
     head=$(cat "$D/head_heartbeat" 2>/dev/null)
-    case $head in '' | *[!0-9]*) head=$START ;; esac
-    if [ $((now - head)) -gt "$HEAD_TIMEOUT" ]; then
-        shutdown "dpgen silent for $((now - head)) s"
+    if [ -n "$head" ] && [ "$head" != "$HEAD_LAST" ]; then
+        HEAD_LAST=$head
+        HEAD_SEEN=$now
     fi
-    if [ -e "$D/control/drain" ]; then
+    if [ $((now - HEAD_SEEN)) -gt "$HEAD_TIMEOUT" ]; then
+        shutdown "dpgen silent for $((now - HEAD_SEEN)) s"
+    fi
+    if [ -e "$D/control/drain" ] || [ -e "$D/control/drain.$ID" ]; then
         busy || shutdown drained
     else
         for ((k = 0; k < SLOTS; k++)); do
@@ -270,6 +375,30 @@ def check_pilot_block(pilot) -> dict:
     return {"slots": slots, "slot_env": [dict(env) for env in slot_env]}
 
 
+class _Beats:
+    """Heartbeats judged by change, on this machine's own clock.
+
+    A heartbeat is alive while its content keeps changing; it is gone once
+    it has stayed the same for ``dead_after`` seconds of *this* process's
+    clock.  The clocks of the machines involved are never compared.  The
+    first sight of a heartbeat counts as a change.
+    """
+
+    def __init__(self):
+        self._seen = {}  # key -> (content, monotonic time it last changed)
+
+    def silent_for(self, key, content: str) -> float:
+        now = time.monotonic()
+        last = self._seen.get(key)
+        if last is None or (content and content != last[0]):
+            self._seen[key] = (content, now)
+            return 0.0
+        return now - last[1]
+
+    def forget(self, key) -> None:
+        self._seen.pop(key, None)
+
+
 # ------------------------------------------------------------ batch type
 
 
@@ -282,10 +411,22 @@ class Pilot(Machine):
     entry's own, so batch folders, uploads and downloads are as for any
     batch type; only submitting and job states go through the shared
     folder.
+
+    :attr:`given_back` maps the id of every job this machine found taken
+    back undone (by a release, or because its worker went silent) to the
+    reason: the pool returns their tasks to the queue without counting a
+    failure.
     """
 
     pilot_dir: str | None = None
     dead_after: float = DEFAULT_DEAD_AFTER
+    missing_limit: int = MISSING_LIMIT
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.given_back = {}
+        self._beats = _Beats()
+        self._missing = {}
 
     @classmethod
     def resources_subfields(cls) -> list:
@@ -312,7 +453,7 @@ class Pilot(Machine):
         return self.pilot_dir
 
     def do_submit(self, job) -> str:
-        """Write the job into the inbox; its id is its hash."""
+        """Write the job into the inbox under a new id of its own."""
         d = self._dir()
         script_file_name = job.script_file_name
         self.context.write_file(fname=script_file_name, write_str=self.gen_script(job))
@@ -321,17 +462,17 @@ class Pilot(Machine):
         self.context.write_file(
             fname=f"{script_file_name}.run", write_str=self.gen_script_command(job)
         )
-        job_id = job.job_hash
+        # a new id for every submission: no marker of an earlier job (an
+        # earlier iteration's batch, an earlier attempt) is ever read for it
+        job_id = f"{job.job_hash[:16]}-{uuid.uuid4().hex[:12]}"
         # the id first: a stop between the two writes leaves an id whose
-        # job is nowhere, which the next check reports as terminated,
+        # job is nowhere, which counts as gone after MISSING_LIMIT checks,
         # never a job in the inbox that a restart submits a second time
         self.context.write_file(job.job_hash + "_job_id", job_id)
         entry = f"{self.context.remote_root}\n{script_file_name}\n"
         q = shlex.quote
         command = (
             f"mkdir -p {q(d + '/inbox')} && "
-            f"rm -f {q(d + '/done/' + job_id)} {q(d + '/cancel/' + job_id)} "
-            f"{q(d + '/running/.code.' + job_id)} && "
             f"printf %s {q(entry)} > {q(d + '/inbox/.' + job_id + '.tmp')} && "
             f"mv -f {q(d + '/inbox/.' + job_id + '.tmp')} {q(d + '/inbox/' + job_id)}"
         )
@@ -343,29 +484,42 @@ class Pilot(Machine):
             )
         return job_id
 
-    def check_status(self, job) -> JobStatus:
-        """From the markers: done, running (with its worker's heartbeat
-        age), waiting in the inbox, or nowhere.
+    def _state_command(self, job_id: str) -> str:
+        """Look for the job where it goes: inbox, running, then the end.
+
+        A job moves inbox -> running (one rename) -> done (written before
+        the running marker goes), so looking in that order cannot miss it.
+        A waiting job of a drained or stopped entry is taken back with one
+        rename to given_back/; if the rename fails a worker took the job
+        first, and it is looked for in running/ as usual.
         """
+        d = shlex.quote(self._dir())
+        j = shlex.quote(job_id)
+        return (
+            f"d={d}; j={j}; "
+            'if [ -f "$d/inbox/$j" ]; then '
+            'if [ -e "$d/control/drain" ] || [ -e "$d/control/stop" ]; then '
+            'mkdir -p "$d/given_back"; '
+            'if mv "$d/inbox/$j" "$d/given_back/$j" 2>/dev/null; then '
+            'echo released > "$d/given_back/$j"; echo "given_back released"; exit 0; fi; '
+            "else echo queued; exit 0; fi; fi; "
+            'for f in "$d/running/$j".*; do [ -e "$f" ] || continue; '
+            'w=${f##*/}; w=${w#"$j".}; w=${w%.*}; '
+            'hb=$(cat "$d/workers/$w/heartbeat" 2>/dev/null | tr -s " \\n" "__"); '
+            'echo "running $w ${hb:-none}"; exit 0; done; '
+            'if [ -f "$d/given_back/$j" ]; then echo "given_back $(cat "$d/given_back/$j")"; exit 0; fi; '
+            'if [ -f "$d/done/$j" ]; then echo "done $(cat "$d/done/$j")"; exit 0; fi; '
+            "echo missing"
+        )
+
+    def check_status(self, job) -> JobStatus:
+        """The job's state from the shared folder's markers."""
         job_id = str(job.job_id)
         if job_id == "":
             return JobStatus.unsubmitted
-        d = shlex.quote(self._dir())
-        j = shlex.quote(job_id)
-        command = (
-            f"d={d}; j={j}; "
-            'if [ -f "$d/done/$j" ]; then echo "done $(cat "$d/done/$j")"; exit 0; fi; '
-            'for f in "$d/running/$j".*; do [ -e "$f" ] || continue; '
-            'w=${f##*/}; w=${w#"$j".}; w=${w%.*}; '
-            'hb=$(cat "$d/workers/$w/heartbeat" 2>/dev/null); '
-            'case $hb in ""|*[!0-9]*) hb=0;; esac; '
-            'echo "running $(( $(date +%s) - hb ))"; exit 0; done; '
-            'if [ -f "$d/inbox/$j" ]; then '
-            'if [ -e "$d/control/drain" ] || [ -e "$d/control/stop" ]; then '
-            'rm -f "$d/inbox/$j"; echo cancelled; else echo queued; fi; exit 0; fi; '
-            "echo missing"
+        ret, stdin, stdout, stderr = self.context.block_call(
+            self._state_command(job_id)
         )
-        ret, stdin, stdout, stderr = self.context.block_call(command)
         if ret != 0:
             raise RuntimeError(
                 f"could not read the state of pilot job {job_id}: "
@@ -373,39 +527,69 @@ class Pilot(Machine):
             )
         words = stdout.read().decode("utf-8").split()
         state = words[0] if words else "missing"
-        if state == "done":
-            if words[1:] == ["0"] and self.check_finish_tag(job):
-                return JobStatus.finished
-            return JobStatus.terminated
+        if state != "missing":
+            self._missing.pop(job_id, None)
+        if state == "queued":
+            return JobStatus.waiting
         if state == "running":
-            age = (
-                int(words[1])
-                if len(words) > 1 and words[1].lstrip("-").isdigit()
-                else 0
-            )
-            if age > self.dead_after:
+            worker = words[1] if len(words) > 1 else ""
+            beat = words[2] if len(words) > 2 and words[2] != "none" else ""
+            silent = self._beats.silent_for(worker, beat)
+            if silent > self.dead_after:
+                self._give_back(job_id, "lost")
                 dlog.warning(
-                    f"pilot job {job_id}: its worker has been silent for {age} s; "
-                    "the job counts as terminated"
+                    f"pilot job {job_id}: its worker {worker} has been silent for "
+                    f"{silent:.0f} s; the job is given back"
                 )
                 return JobStatus.terminated
             return JobStatus.running
-        if state == "queued":
+        if state == "given_back":
+            self.given_back[job_id] = words[1] if len(words) > 1 else "released"
+            return JobStatus.terminated
+        if state == "done":
+            if words[1:2] == ["0"] and self.check_finish_tag(job):
+                return JobStatus.finished
+            return JobStatus.terminated
+        count = self._missing.get(job_id, 0) + 1
+        self._missing[job_id] = count
+        if count < self.missing_limit:
+            # not found anywhere this time: a shared file system can show a
+            # folder's old contents for a while, so only a job missing
+            # several checks in a row is gone
+            if job.job_state in (JobStatus.running, JobStatus.waiting):
+                return job.job_state
             return JobStatus.waiting
         return JobStatus.terminated
+
+    def _give_back(self, job_id: str, reason: str) -> None:
+        """Mark a running job taken back undone, and ask its worker (should
+        it wake up) to stop it.
+        """
+        d = self._dir()
+        q = shlex.quote
+        self.context.block_call(
+            f"mkdir -p {q(d + '/given_back')} {q(d + '/cancel')} && "
+            f"{{ [ -e {q(d + '/given_back/' + job_id)} ] || "
+            f"echo {q(reason)} > {q(d + '/given_back/' + job_id)}; }} && "
+            f"touch {q(d + '/cancel/' + job_id)}"
+        )
+        self.given_back[job_id] = reason
 
     def check_finish_tag(self, job) -> bool:
         return self.context.check_file_exists(job.job_hash + "_job_tag_finished")
 
     def kill(self, job) -> None:
         """Take the job out of the inbox, or ask its worker to stop it."""
-        if not str(job.job_id):
+        job_id = str(job.job_id)
+        if not job_id:
             return
         d = self._dir()
         q = shlex.quote
         self.context.block_call(
-            f"rm -f {q(d + '/inbox/' + str(job.job_id))}; "
-            f"mkdir -p {q(d + '/cancel')} && touch {q(d + '/cancel/' + str(job.job_id))}"
+            f"mkdir -p {q(d + '/given_back')} {q(d + '/cancel')}; "
+            f"mv {q(d + '/inbox/' + job_id)} {q(d + '/given_back/' + job_id)} 2>/dev/null "
+            f"&& echo killed > {q(d + '/given_back/' + job_id)}; "
+            f"touch {q(d + '/cancel/' + job_id)}"
         )
 
 
@@ -417,8 +601,19 @@ class _PilotJob:
     id: str
     machine: Any = field(default=None, repr=False)
     submission: Any = field(default=None, repr=False)
-    seen_running: float | None = None  # when its job was first seen running
     hash: str = ""
+    seen_running: float | None = None  # monotonic time its job was first running
+
+
+@dataclass
+class _Worker:
+    """A worker as its folder shows it."""
+
+    alive: bool
+    slots: int
+    exited: bool
+    reason: str
+    lived: float | None  # seconds from start to end, on the worker's clock
 
 
 @dataclass
@@ -439,7 +634,11 @@ class _PilotEntry:
     quick_ends: int = 0
     ready_slots: int = 0
     prepared: bool = False
-    workers: dict = field(default_factory=dict)  # id -> (age, slots, exited)
+    workers: dict = field(default_factory=dict)  # id -> _Worker
+    # pilots asked to stop or drain by the manager: their end is expected
+    retiring: set = field(default_factory=set)
+    # live workers of no tracked pilot, already asked to drain
+    orphans: set = field(default_factory=set)
 
 
 _ACTIVE = None
@@ -462,9 +661,11 @@ class PilotManager:
         The checked pool of the stage (see decide_machine); its entries
         with a ``"pilot"`` block get pilots, its ``pilot_heartbeat`` and
         ``pilot_head_timeout`` set the timing.
-    poll, dead_after : float, optional
-        A worker's round and how long a silent worker counts as alive;
-        tests make them small.
+    poll, dead_after, kill_grace, start_timeout, stop_timeout : float, optional
+        A worker's round; how long a heartbeat may stay unchanged; the
+        workers' TERM-to-KILL grace; how long a running pilot may take to
+        start its worker; how long `stop` waits for the current round.
+        Tests make them small.
     """
 
     def __init__(
@@ -473,16 +674,25 @@ class PilotManager:
         pool: dict,
         poll: float = DEFAULT_POLL,
         dead_after: float = DEFAULT_DEAD_AFTER,
+        kill_grace: float = DEFAULT_KILL_GRACE,
+        start_timeout: float = DEFAULT_START_TIMEOUT,
+        stop_timeout: float | None = None,
     ):
         self.run_dir = os.path.abspath(os.fspath(run_dir))
         self.heartbeat = pool.get("pilot_heartbeat", DEFAULT_HEARTBEAT)
         self.head_timeout = pool.get("pilot_head_timeout", DEFAULT_HEAD_TIMEOUT)
         self.poll = poll
         self.dead_after = dead_after
+        self.kill_grace = kill_grace
+        self.start_timeout = start_timeout
+        self.stop_timeout = (
+            stop_timeout if stop_timeout is not None else max(60.0, 3 * self.heartbeat)
+        )
         self.local_root = os.path.join(self.run_dir, PILOTS_DIR)
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
+        self._beats = _Beats()
         self.entries = {}
         for entry in pool["entries"]:
             if entry.get("pilot") is None:
@@ -519,6 +729,21 @@ class PilotManager:
             entry = self.entries[name]
             return 0 if entry.released else entry.ready_slots
 
+    def describe(self, name) -> str:
+        """Why the entry takes no work, for the pool's waiting message."""
+        with self._lock:
+            entry = self.entries[name]
+            if entry.released:
+                return "released (`dpgen pilots resume` takes it back)"
+            if entry.halted:
+                return (
+                    f"halted after {entry.quick_ends} pilots in a row ended at "
+                    "once (`dpgen pilots resume` tries again)"
+                )
+            if entry.ready_slots:
+                return f"{entry.ready_slots} slots running"
+            return f"no pilot running yet ({len(entry.pilots)} submitted)"
+
     def start(self) -> None:
         """Load the record, adopt or submit pilots, and start the thread."""
         global _ACTIVE
@@ -537,26 +762,43 @@ class PilotManager:
         remove the shared folders.  Without ``final`` (dpgen stopped on
         an error) the pilots stay, so a restart finds them; they exit by
         themselves after ``pilot_head_timeout`` otherwise.
+
+        The current round gets ``stop_timeout`` seconds to end; a round
+        hung on a dead connection is left behind (the thread is a daemon)
+        and the final stop then uses fresh connections only.
         """
         global _ACTIVE
         self._stop.set()
+        hung = False
         if self._thread is not None:
-            self._thread.join()
+            self._thread.join(self.stop_timeout)
+            hung = self._thread.is_alive()
+            if hung:
+                dlog.warning(
+                    f"pilot manager: its round did not end within "
+                    f"{self.stop_timeout:.0f} s; stopping without it"
+                )
             self._thread = None
         if _ACTIVE is self:
             _ACTIVE = None
         if not final:
             return
+        stopped = True
         for entry in self.entries.values():
             try:
-                self._finish_entry(entry)
+                self._finish_entry(entry, fresh=hung)
             except Exception as e:
+                stopped = False
                 dlog.warning(
                     f"pilots of entry '{entry.name}': could not stop them all "
                     f"({type(e).__name__}: {e}); they exit by themselves within "
-                    f"{self.head_timeout} s"
+                    f"{self.head_timeout} s, and the next `dpgen run` here "
+                    "adopts or stops them"
                 )
-        self._write_record(stopped=True)
+        if stopped:
+            # requests belong to this run; the next run starts without them
+            shutil.rmtree(requests_dir(self.run_dir), ignore_errors=True)
+        self._write_record(stopped=stopped)
 
     # ------------------------------------------------------------ the loop
 
@@ -572,6 +814,8 @@ class PilotManager:
     def tick(self) -> None:
         """One round over every entry: heartbeat, requests, pilots."""
         for entry in self.entries.values():
+            if self._stop.is_set() and self._thread is not None:
+                break
             try:
                 self._tick_entry(entry)
             except Exception as e:
@@ -589,24 +833,30 @@ class PilotManager:
         if not entry.prepared:
             self._prepare(entry)
             entry.prepared = True
+        self._requests(entry)
+        # dpgen's heartbeat (it only has to change) and the entry's drain
+        # state, every round, so a lost write is made good the next one
+        drain = self._q(entry, "control/drain")
         self._call(
             entry,
-            f"date +%s > {self._q(entry, '.head_heartbeat.tmp')} && "
-            f"mv -f {self._q(entry, '.head_heartbeat.tmp')} "
-            f"{self._q(entry, 'head_heartbeat')}",
+            f"echo {shlex.quote(uuid.uuid4().hex)} > {self._q(entry, '.head_heartbeat.tmp')} && "
+            f"mv -f {self._q(entry, '.head_heartbeat.tmp')} {self._q(entry, 'head_heartbeat')} && "
+            + (f"touch {drain}" if entry.released else f"rm -f {drain}"),
         )
-        self._requests(entry)
         entry.workers = self._read_workers(entry)
+        self._drain_strangers(entry)
+        self._retire_extras(entry)
         for pilot in list(entry.pilots.values()):
             self._check_pilot(entry, pilot)
         if not entry.released and not entry.halted:
-            missing = entry.max_jobs - len(entry.pilots)
-            for _ in range(max(0, missing)):
+            for _ in range(max(0, entry.max_jobs - len(entry.pilots))):
+                if entry.halted:
+                    break
                 self._submit_pilot(entry)
         ready = sum(
-            slots
-            for age, slots, exited in entry.workers.values()
-            if not exited and age <= self.dead_after
+            worker.slots
+            for wid, worker in entry.workers.items()
+            if worker.alive and wid in entry.pilots and wid not in entry.retiring
         )
         with self._lock:
             entry.ready_slots = ready
@@ -652,8 +902,9 @@ class PilotManager:
     def _q(entry: _PilotEntry, path: str) -> str:
         return shlex.quote(posixpath.join(entry.shared_dir, path))
 
-    def _call(self, entry: _PilotEntry, command: str) -> str:
-        ret, stdin, stdout, stderr = entry.control.context.block_call(command)
+    @staticmethod
+    def _call_on(machine, command: str) -> str:
+        ret, stdin, stdout, stderr = machine.context.block_call(command)
         if ret != 0:
             raise RuntimeError(
                 f"command failed on the machine (return code {ret}): "
@@ -661,12 +912,21 @@ class PilotManager:
             )
         return stdout.read().decode("utf-8")
 
+    def _call(self, entry: _PilotEntry, command: str, machine=None) -> str:
+        return self._call_on(machine or entry.control, command)
+
     def _prepare(self, entry: _PilotEntry) -> None:
-        """Make the shared folder and write the workers' settings."""
+        """Make the shared folder and write the workers' settings.
+
+        A run starts without the stop requests of an earlier one: a stop
+        file left by an interrupted final stop would end every new pilot
+        at once.
+        """
         lines = [
             f"SLOTS={entry.slots}",
             f"POLL={self.poll}",
             f"HEAD_TIMEOUT={int(self.head_timeout)}",
+            f"KILL_GRACE={int(self.kill_grace)}",
         ]
         commands = [
             "mkdir -p "
@@ -676,6 +936,7 @@ class PilotManager:
                     "inbox",
                     "running",
                     "done",
+                    "given_back",
                     "cancel",
                     "control",
                     "workers",
@@ -683,7 +944,8 @@ class PilotManager:
                 )
             ),
             f"printf %s {shlex.quote(chr(10).join(lines) + chr(10))} > {self._q(entry, 'config')}",
-            f"rm -f {self._q(entry, 'slot_env')}/*",
+            f"rm -f {self._q(entry, 'slot_env')}/* {self._q(entry, 'control')}/stop "
+            f"{self._q(entry, 'control')}/stop.* {self._q(entry, 'control')}/drain.*",
         ]
         for k, env in enumerate(entry.slot_env):
             text = "".join(
@@ -692,51 +954,100 @@ class PilotManager:
             commands.append(
                 f"printf %s {shlex.quote(text)} > {self._q(entry, 'slot_env/' + str(k))}"
             )
-        if not entry.released:
-            commands.append(f"rm -f {self._q(entry, 'control/drain')}")
         self._call(entry, " && ".join(commands))
 
     def _requests(self, entry: _PilotEntry) -> None:
-        """`dpgen pilots release/resume`: a local <entry>.release file."""
-        wanted = os.path.exists(
-            os.path.join(requests_dir(self.run_dir), entry.name + ".release")
-        )
+        """`dpgen pilots release/resume` (files in the requests folder).
+
+        The released flag is set before anything is taken back, so the
+        pool never judges a taken-back job as an entry that was not
+        released.
+        """
+        folder = requests_dir(self.run_dir)
+        resume = os.path.join(folder, entry.name + ".resume")
+        if os.path.exists(resume):
+            os.remove(resume)
+            with self._lock:
+                was = (entry.released, entry.halted)
+                entry.released = False
+                entry.halted = False
+                entry.quick_ends = 0
+            if any(was):
+                dlog.info(f"pilots of entry '{entry.name}' resumed")
+        wanted = os.path.exists(os.path.join(folder, entry.name + ".release"))
         if wanted and not entry.released:
-            self._call(entry, f"touch {self._q(entry, 'control/drain')}")
-            for pilot in list(entry.pilots.values()):
-                if self._job_state(pilot) == JobStatus.waiting:
-                    self._kill_pilot(entry, pilot)
             with self._lock:
                 entry.released = True
+            self._call(entry, f"touch {self._q(entry, 'control/drain')}")
+            for pilot in list(entry.pilots.values()):
+                pilot.submission.update_submission_state()
+                if self._job_state(pilot) == JobStatus.waiting:
+                    self._kill_pilot(entry, pilot)
             dlog.info(
                 f"pilots of entry '{entry.name}' released: they finish their "
                 "jobs and exit, and get no replacement until resumed"
             )
         elif not wanted and entry.released:
-            self._call(entry, f"rm -f {self._q(entry, 'control/drain')}")
             with self._lock:
                 entry.released = False
-                entry.halted = False
-                entry.quick_ends = 0
             dlog.info(f"pilots of entry '{entry.name}' resumed")
 
-    def _read_workers(self, entry: _PilotEntry) -> dict:
-        """{worker id: (heartbeat age, slots, exited)} from the shared folder."""
+    def _read_workers(self, entry: _PilotEntry, machine=None) -> dict:
+        """{worker id: _Worker} from the shared folder.
+
+        Alive means: not exited, and its heartbeat changed within
+        ``dead_after`` seconds of this process's clock.
+        """
         out = self._call(
             entry,
-            f"cd {self._q(entry, 'workers')} 2>/dev/null || exit 0; now=$(date +%s); "
+            f"cd {self._q(entry, 'workers')} 2>/dev/null || exit 0; "
             'for w in *; do [ -d "$w" ] || continue; '
-            'hb=$(cat "$w/heartbeat" 2>/dev/null); case $hb in ""|*[!0-9]*) hb=0;; esac; '
-            's=$(cat "$w/slots" 2>/dev/null); case $s in ""|*[!0-9]*) s=1;; esac; '
-            'if [ -e "$w/exited" ]; then e=1; else e=0; fi; '
-            'echo "$w $((now - hb)) $s $e"; done',
+            'hb=$(cat "$w/heartbeat" 2>/dev/null | tr -s " \\n\\t" "___"); '
+            's=$(cat "$w/slots" 2>/dev/null); st=$(cat "$w/started" 2>/dev/null); '
+            'en=$(cat "$w/ended" 2>/dev/null); '
+            'if [ -e "$w/exited" ]; then ex=1; r=$(head -c 200 "$w/exited" | tr "\\n\\t" "  "); '
+            "else ex=0; r=; fi; "
+            'printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$w" "${hb:-none}" "${s:-1}" '
+            '"${st:-}" "${en:-}" "$ex" "$r"; done',
+            machine,
         )
         workers = {}
         for line in out.splitlines():
-            parts = line.split()
-            if len(parts) == 4:
-                workers[parts[0]] = (int(parts[1]), int(parts[2]), parts[3] == "1")
+            parts = line.split("\t")
+            if len(parts) != 7:
+                continue
+            wid, beat, slots, started, ended, exited, reason = parts
+            exited = exited == "1"
+            silent = self._beats.silent_for(
+                (entry.name, wid), "" if beat == "none" else beat
+            )
+            lived = None
+            if started.isdigit() and ended.isdigit():
+                lived = int(ended) - int(started)
+            workers[wid] = _Worker(
+                alive=not exited and silent <= self.dead_after,
+                slots=int(slots) if slots.isdigit() else 1,
+                exited=exited,
+                reason=reason.strip(),
+                lived=lived,
+            )
         return workers
+
+    def _drain_strangers(self, entry: _PilotEntry) -> None:
+        """Drain live workers no tracked pilot owns (pilots the manager
+        lost track of: an uncertain submission, a failed adoption): they
+        finish their jobs and exit, so the entry never holds more than
+        ``max_jobs`` nodes for long.
+        """
+        for wid, worker in entry.workers.items():
+            if not worker.alive or wid in entry.pilots or wid in entry.orphans:
+                continue
+            self._call(entry, f"touch {self._q(entry, 'control/drain.' + wid)}")
+            entry.orphans.add(wid)
+            dlog.warning(
+                f"pilots of entry '{entry.name}': worker {wid} belongs to no "
+                "pilot this run tracks; it finishes its jobs and exits"
+            )
 
     def _submission(self, entry: _PilotEntry, pilot: _PilotJob):
         """The pilot's dpdispatcher submission; the same for the same pilot."""
@@ -764,26 +1075,59 @@ class PilotManager:
         submission.generate_jobs()
         return submission
 
+    def _quick_end(self, entry: _PilotEntry, what: str) -> None:
+        entry.quick_ends += 1
+        if entry.quick_ends >= MAX_QUICK_ENDS and not entry.halted:
+            with self._lock:
+                entry.halted = True
+            dlog.warning(
+                f"pilots of entry '{entry.name}': {entry.quick_ends} pilots in a "
+                f"row failed at once (last: {what}); no more pilots are "
+                "submitted for it until `dpgen pilots resume`; check its machine "
+                f"settings and the pilot folders under {entry.machine_dict.get('remote_root')}"
+            )
+
     def _submit_pilot(self, entry: _PilotEntry) -> None:
+        """Submit one new pilot.  A submission that fails is not retried
+        under the same pilot: should it have reached the scheduler after
+        all, its worker is a stranger and gets drained.
+        """
         pilot = _PilotJob(id=f"p{entry.next:04d}")
         entry.next += 1
-        pilot.machine = self._machine(entry, os.path.join(entry.local_dir, pilot.id))
-        pilot.submission = self._submission(entry, pilot)
-        pilot.hash = pilot.submission.submission_hash
-        entry.pilots[pilot.id] = pilot
-        self._write_record()
-        submission = pilot.submission
-        submission.update_submission_state()
-        submission.upload_jobs()
-        submission.handle_unexpected_submission_state(continue_on_failure=True)
-        submission.submission_to_json()
-        job = submission.belonging_jobs[0]
+        try:
+            pilot.machine = self._machine(
+                entry, os.path.join(entry.local_dir, pilot.id)
+            )
+            pilot.submission = self._submission(entry, pilot)
+            pilot.hash = pilot.submission.submission_hash
+            entry.pilots[pilot.id] = pilot
+            self._write_record()
+            submission = pilot.submission
+            submission.update_submission_state()
+            submission.upload_jobs()
+            submission.handle_unexpected_submission_state(continue_on_failure=True)
+            submission.submission_to_json()
+            job = submission.belonging_jobs[0]
+            if not str(job.job_id):
+                raise RuntimeError("the scheduler gave no job id")
+        except Exception as e:
+            entry.pilots.pop(pilot.id, None)
+            self._close(pilot.machine)
+            self._write_record()
+            dlog.warning(
+                f"pilots of entry '{entry.name}': pilot {pilot.id} could not be "
+                f"submitted ({type(e).__name__}: {e})"
+            )
+            self._quick_end(entry, f"submission failed: {e}")
+            return
         dlog.info(
             f"pilots of entry '{entry.name}': pilot {pilot.id} submitted as job {job.job_id}"
         )
 
     def _adopt(self, entry: _PilotEntry, record: dict) -> None:
-        """Reattach a recorded pilot after a restart, or forget it."""
+        """Reattach a recorded pilot after a restart, or forget it (its
+        worker, if it runs, is then a stranger and gets drained).
+        """
         pilot = _PilotJob(id=record["id"], hash=record.get("hash", ""))
         try:
             pilot.machine = self._machine(
@@ -793,8 +1137,8 @@ class PilotManager:
             if pilot.submission.submission_hash != pilot.hash:
                 dlog.warning(
                     f"pilots of entry '{entry.name}': pilot {pilot.id}'s settings "
-                    "changed since it was submitted; it is not adopted (stop its "
-                    "job by hand if it still runs)"
+                    "changed since it was submitted; it is not adopted and its "
+                    "worker is drained"
                 )
                 self._close(pilot.machine)
                 return
@@ -803,11 +1147,15 @@ class PilotManager:
         except Exception as e:
             dlog.warning(
                 f"pilots of entry '{entry.name}': pilot {pilot.id} could not be "
-                f"reattached ({type(e).__name__}: {e}); it is forgotten"
+                f"reattached ({type(e).__name__}: {e}); its worker is drained"
             )
             self._close(pilot.machine)
             return
-        if self._job_state(pilot) in (JobStatus.waiting, JobStatus.running):
+        if self._job_state(pilot) in (
+            JobStatus.waiting,
+            JobStatus.running,
+            JobStatus.completing,
+        ):
             entry.pilots[pilot.id] = pilot
             dlog.info(f"pilots of entry '{entry.name}': pilot {pilot.id} adopted")
         else:
@@ -821,59 +1169,75 @@ class PilotManager:
     def _check_pilot(self, entry: _PilotEntry, pilot: _PilotJob) -> None:
         pilot.submission.update_submission_state()
         state = self._job_state(pilot)
-        if state == JobStatus.unsubmitted:
-            # its submission failed part way (a lost connection): try again
-            pilot.submission.upload_jobs()
-            pilot.submission.handle_unexpected_submission_state(
-                continue_on_failure=True
-            )
-            pilot.submission.submission_to_json()
-            return
+        worker = entry.workers.get(pilot.id)
         if state == JobStatus.waiting:
             return
         if state in (JobStatus.running, JobStatus.completing):
+            now = time.monotonic()
             if pilot.seen_running is None:
-                pilot.seen_running = time.time()
+                pilot.seen_running = now
+            if worker is None and now - pilot.seen_running > self.start_timeout:
+                # running for the scheduler, but no worker ever started
+                self._end_stuck(entry, pilot, "its worker never started")
+            elif worker is not None and not worker.alive and not worker.exited:
+                # the worker went silent while its job runs (a hung node or
+                # file system): replace it
+                self._end_stuck(entry, pilot, "its worker went silent")
             return
-        # the pilot's job ended
-        worker = entry.workers.get(pilot.id)
-        reason = ""
-        if worker is not None and worker[2]:
-            reason = self._call(
-                entry,
-                f"cat {self._q(entry, 'workers/' + pilot.id + '/exited')} 2>/dev/null || true",
-            ).strip()
-        expected = reason in ("stopped", "drained")
-        quick = worker is None or (
-            pilot.seen_running is not None
-            and time.time() - pilot.seen_running < QUICK_END
+        # the pilot's job ended (or was never submitted: forget it)
+        reason = worker.reason if worker is not None and worker.exited else ""
+        expected = pilot.id in entry.retiring or (
+            reason == "drained" and entry.released
         )
         del entry.pilots[pilot.id]
+        entry.retiring.discard(pilot.id)
+        if expected:
+            self._clean(pilot)
+            dlog.info(
+                f"pilots of entry '{entry.name}': pilot {pilot.id} ended ({reason or state})"
+            )
+            return
+        # keep its folder (pilot.log) for a look; say where it is
+        self._close(pilot.machine)
+        dlog.warning(
+            f"pilots of entry '{entry.name}': pilot {pilot.id} ended "
+            f"({reason or state}); a new one replaces it; its folder, with "
+            f"pilot.log, is {self._remote_folder(pilot)}"
+        )
+        if worker is None or worker.lived is None or worker.lived < QUICK_END:
+            self._quick_end(entry, f"pilot {pilot.id} ended ({reason or state})")
+        else:
+            entry.quick_ends = 0
+
+    def _end_stuck(self, entry: _PilotEntry, pilot: _PilotJob, why: str) -> None:
+        dlog.warning(
+            f"pilots of entry '{entry.name}': pilot {pilot.id} is stopped: {why}; "
+            f"its folder, with pilot.log, is {self._remote_folder(pilot)}"
+        )
+        if self._kill_pilot(entry, pilot, clean=False):
+            self._quick_end(entry, f"pilot {pilot.id}: {why}")
+
+    @staticmethod
+    def _remote_folder(pilot: _PilotJob) -> str:
+        try:
+            return posixpath.join(
+                pilot.machine.context.temp_remote_root,
+                pilot.submission.submission_hash,
+            )
+        except Exception:
+            return "(unknown)"
+
+    def _clean(self, pilot: _PilotJob) -> None:
         try:
             pilot.submission.clean_jobs()
         except Exception:  # noqa: S110 - a leftover folder is harmless
             pass
         self._close(pilot.machine)
-        if expected:
-            dlog.info(
-                f"pilots of entry '{entry.name}': pilot {pilot.id} ended ({reason})"
-            )
-            return
-        dlog.warning(
-            f"pilots of entry '{entry.name}': pilot {pilot.id} ended "
-            f"({reason or state}); a new one replaces it"
-        )
-        entry.quick_ends = entry.quick_ends + 1 if quick else 0
-        if entry.quick_ends >= MAX_QUICK_ENDS:
-            entry.halted = True
-            dlog.warning(
-                f"pilots of entry '{entry.name}': {entry.quick_ends} pilots in a "
-                "row ended right after they started; no more pilots are "
-                "submitted for it (check its machine settings and pilot.log; "
-                "`dpgen pilots resume` tries again)"
-            )
 
-    def _kill_pilot(self, entry: _PilotEntry, pilot: _PilotJob) -> None:
+    def _kill_pilot(self, entry: _PilotEntry, pilot: _PilotJob, clean=True) -> bool:
+        """Cancel the pilot's job.  It stays tracked when that fails, so
+        it is neither forgotten nor replaced while it may hold a node.
+        """
         job = pilot.submission.belonging_jobs[0]
         try:
             if str(job.job_id):
@@ -881,39 +1245,69 @@ class PilotManager:
         except Exception as e:
             dlog.warning(
                 f"pilots of entry '{entry.name}': could not stop pilot {pilot.id} "
-                f"(job {job.job_id}): {e}"
+                f"(job {job.job_id}): {e}; trying again next round"
             )
-        try:
-            pilot.submission.clean_jobs()
-        except Exception:  # noqa: S110 - a leftover folder is harmless
-            pass
-        self._close(pilot.machine)
+            entry.retiring.add(pilot.id)
+            return False
         entry.pilots.pop(pilot.id, None)
+        entry.retiring.discard(pilot.id)
+        if clean:
+            self._clean(pilot)
+        else:
+            self._close(pilot.machine)
+        return True
 
-    def _finish_entry(self, entry: _PilotEntry) -> None:
-        """The run is over: stop every worker and pilot, remove the folder."""
-        if entry.control is None:
-            entry.control = self._control_machine(entry)
-        self._call(
-            entry,
+    def _finish_entry(self, entry: _PilotEntry, fresh: bool = False) -> None:
+        """The run is over: stop every worker, cancel queued pilots, wait
+        for the workers to exit, remove the shared folder.
+
+        ``fresh``: the manager's thread may still hold its connections
+        (a hung round), so only a new control connection is used and
+        queued pilots are named for cancelling by hand.
+        """
+        if fresh or entry.control is None:
+            control = self._control_machine(entry)
+        else:
+            control = entry.control
+        self._call_on(
+            control,
             f"mkdir -p {self._q(entry, 'control')} && touch {self._q(entry, 'control/stop')}",
         )
+        queued = []
         for pilot in list(entry.pilots.values()):
-            self._kill_pilot(entry, pilot)
-        # the workers saw the stop file within a round; then the folder goes
-        deadline = time.time() + 3 * self.poll + 5
-        while time.time() < deadline:
-            workers = self._read_workers(entry)
-            if all(
-                exited or age > self.dead_after for age, _, exited in workers.values()
-            ):
+            entry.retiring.add(pilot.id)
+            if fresh:
+                queued.append(str(pilot.submission.belonging_jobs[0].job_id))
+                continue
+            try:
+                pilot.submission.update_submission_state()
+            except Exception:  # noqa: S110 - judged as still queued below
+                pass
+            if self._job_state(pilot) == JobStatus.waiting:
+                if not self._kill_pilot(entry, pilot):
+                    raise RuntimeError(f"pilot {pilot.id} could not be cancelled")
+        # running pilots: their workers stop their jobs (TERM, then KILL
+        # after kill_grace) and exit within a round; their jobs then end
+        deadline = time.monotonic() + self.kill_grace + 3 * self.poll + 30
+        while time.monotonic() < deadline:
+            workers = self._read_workers(entry, control)
+            if not any(worker.alive for worker in workers.values()):
                 break
             time.sleep(min(self.poll, 5))
-        self._call(entry, f"rm -rf {shlex.quote(entry.shared_dir)}")
-        self._close(entry.control)
+        self._call(entry, f"rm -rf {shlex.quote(entry.shared_dir)}", control)
+        if not fresh:
+            for pilot in list(entry.pilots.values()):
+                self._clean(pilot)
+        entry.pilots.clear()
+        self._close(control)
         entry.control = None
         with self._lock:
             entry.ready_slots = 0
+        if queued:
+            dlog.warning(
+                f"pilots of entry '{entry.name}': cancel these jobs by hand if "
+                f"they are still queued: {', '.join(queued)}"
+            )
         dlog.info(f"pilots of entry '{entry.name}' stopped")
 
     # ------------------------------------------------------------- record
@@ -930,6 +1324,7 @@ class PilotManager:
                 entry.name: {
                     "next": entry.next,
                     "released": entry.released,
+                    "halted": entry.halted,
                     "shared_dir": entry.shared_dir,
                     "pilots": [
                         {
@@ -957,20 +1352,29 @@ class PilotManager:
             return
         with open(path) as fp:
             data = json.load(fp)
-        if data.get("stopped"):
-            # the last run ended normally: its pilots are gone; numbering
-            # goes on so a pilot folder is never reused
-            for name, saved in data.get("entries", {}).items():
-                if name in self.entries:
-                    self.entries[name].next = int(saved.get("next", 1))
-            return
         for name, saved in data.get("entries", {}).items():
             entry = self.entries.get(name)
             if entry is None:
                 continue
+            # numbering goes on, so a pilot folder or worker id is never reused
             entry.next = int(saved.get("next", 1))
+            if data.get("stopped"):
+                continue  # the last run ended normally: its pilots are gone
             for record in saved.get("pilots", []):
                 self._adopt(entry, record)
+            # fewer pilots wanted than adopted: drain the newest extras
+            extra = sorted(entry.pilots)[entry.max_jobs :]
+            for pid in extra:
+                entry.retiring.add(pid)
+                dlog.info(
+                    f"pilots of entry '{name}': pilot {pid} is more than max_jobs "
+                    f"{entry.max_jobs}; it finishes its jobs and exits"
+                )
+
+    def _retire_extras(self, entry: _PilotEntry) -> None:
+        for pid in sorted(entry.retiring):
+            if pid in entry.pilots:
+                self._call(entry, f"touch {self._q(entry, 'control/drain.' + pid)}")
 
 
 # ------------------------------------------------------------ dpgen run
@@ -987,7 +1391,10 @@ def start_pilots(mdata: dict, run_dir, **options):
 
 
 def request_release(run_dir, entry_name: str, release: bool) -> str:
-    """`dpgen pilots release|resume`: leave the request for the manager."""
+    """`dpgen pilots release|resume`: leave the request for the manager.
+
+    A resume also undoes a halt (pilots that kept failing at once).
+    """
     folder = requests_dir(run_dir)
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, entry_name + ".release")
@@ -997,4 +1404,7 @@ def request_release(run_dir, entry_name: str, release: bool) -> str:
         return path
     if os.path.exists(path):
         os.remove(path)
-    return path
+    resume = os.path.join(folder, entry_name + ".resume")
+    with open(resume, "w") as fp:
+        fp.write("resume\n")
+    return resume

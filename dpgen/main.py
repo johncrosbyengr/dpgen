@@ -121,7 +121,8 @@ def main_parser() -> argparse.ArgumentParser:
         "ACTION",
         choices=["release", "resume", "status"],
         help="release: the entry's pilots finish their jobs and exit, and get "
-        "no replacement; resume: undo a release; status: list the pilots",
+        "no replacement; resume: undo a release, or try again an entry halted "
+        "because its pilots kept failing; status: list the pilots",
     )
     parser_pilots.add_argument(
         "ENTRY", type=str, nargs="?", help="the fp pool entry (release, resume)"
@@ -276,12 +277,26 @@ def pilots_command(args):
         if record.get("stopped"):
             print("the run ended; its pilots were stopped")
         for name, entry in sorted(entries.items()):
-            state = "released" if entry.get("released") else "active"
+            if entry.get("released"):
+                state = "released"
+            elif entry.get("halted"):
+                state = (
+                    "halted (its pilots kept failing; `dpgen pilots resume` retries)"
+                )
+            else:
+                state = "active"
             pilots = ", ".join(
                 f"{p['id']} (job {p.get('job_id') or '?'})" for p in entry["pilots"]
             )
             print(f"{name}: {state}; pilots: {pilots or 'none'}")
         return
+    if not args.ENTRY:
+        sys.exit(
+            f"name the pilot entry to {args.ACTION}; pilot entries: "
+            f"{', '.join(sorted(entries))}"
+        )
+    if record.get("stopped"):
+        sys.exit("the run ended and its pilots were stopped; nothing to " + args.ACTION)
     if args.ENTRY not in entries:
         sys.exit(
             f"no pilot entry {args.ENTRY!r}; pilot entries: {', '.join(sorted(entries))}"
