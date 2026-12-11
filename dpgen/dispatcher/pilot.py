@@ -410,6 +410,31 @@ class _Beats:
 
 # ------------------------------------------------------------ batch type
 
+# the heartbeat and missing-job timings of every shared folder, kept here
+# rather than on the machine object: see _pilot_state
+_PILOT_STATE: dict[str, tuple[_Beats, dict]] = {}
+
+# a job that checks find in no folder is gone only after this many seconds
+# AND missing_limit checks, so neither a file system that shows old contents
+# for a moment nor a job renaming itself between folders buries it
+DEFAULT_MISSING_AFTER = 120.0
+
+
+def _pilot_state(pilot_dir: str) -> tuple:
+    """The (_Beats, missing-dict) of one shared folder.
+
+    A reconnect builds a new Pilot machine for the same folder, and a fresh
+    machine with fresh empty timings would restart every heartbeat clock;
+    with reconnects every few seconds, a dead worker's jobs would never be
+    declared lost.  The timings therefore belong to the folder, not to the
+    machine reading it.
+    """
+    state = _PILOT_STATE.get(pilot_dir)
+    if state is None:
+        state = (_Beats(), {})
+        _PILOT_STATE[pilot_dir] = state
+    return state
+
 
 class Pilot(Machine):
     """Run jobs through the pilot workers of one pool entry.
@@ -430,12 +455,22 @@ class Pilot(Machine):
     pilot_dir: str | None = None
     dead_after: float = DEFAULT_DEAD_AFTER
     missing_limit: int = MISSING_LIMIT
+    missing_after: float = DEFAULT_MISSING_AFTER
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.given_back = {}
-        self._beats = _Beats()
-        self._missing = {}
+        # _beats and _missing are not here: they belong to the shared
+        # folder and live in _pilot_state, so a reconnect's new machine
+        # keeps the timings of the machine it replaced
+
+    @property
+    def _beats(self) -> _Beats:
+        return _pilot_state(self._dir())[0]
+
+    @property
+    def _missing(self) -> dict:
+        return _pilot_state(self._dir())[1]
 
     @classmethod
     def resources_subfields(cls) -> list:
@@ -475,8 +510,9 @@ class Pilot(Machine):
         # earlier iteration's batch, an earlier attempt) is ever read for it
         job_id = f"{job.job_hash[:16]}-{uuid.uuid4().hex[:12]}"
         # the id first: a stop between the two writes leaves an id whose
-        # job is nowhere, which counts as gone after MISSING_LIMIT checks,
-        # never a job in the inbox that a restart submits a second time
+        # job is nowhere, which counts as gone (and given back) after a
+        # while, never a job in the inbox that a restart submits a second
+        # time
         self.context.write_file(job.job_hash + "_job_id", job_id)
         entry = f"{self.context.remote_root}\n{script_file_name}\n"
         q = shlex.quote
@@ -485,26 +521,43 @@ class Pilot(Machine):
             f"printf %s {q(entry)} > {q(d + '/inbox/.' + job_id + '.tmp')} && "
             f"mv -f {q(d + '/inbox/.' + job_id + '.tmp')} {q(d + '/inbox/' + job_id)}"
         )
-        ret, stdin, stdout, stderr = self.context.block_call(command)
+        # torque.py owns this error class; imported here to leave this
+        # module's import block as it is
+        from dpgen.dispatcher.torque import SubmitUncertain
+
+        try:
+            ret, stdin, stdout, stderr = self.context.block_call(posix_sh(command))
+        except Exception as e:
+            # the command may have reached the inbox before the link broke
+            raise SubmitUncertain(
+                f"the pilot inbox command for job {job_id} did not end cleanly "
+                f"({type(e).__name__}: {e}); the job may be in the inbox {d}, "
+                "so it is not reported as not submitted"
+            ) from e
         if ret != 0:
-            raise RuntimeError(
+            # the id file says the job exists; whether it is in the inbox,
+            # the continuing batch will look that up
+            raise SubmitUncertain(
                 f"could not put job {job_id} into the pilot inbox {d}: "
-                f"{stderr.read().decode('utf-8')} return code {ret}"
+                f"{stderr.read().decode('utf-8')} return code {ret}; the job "
+                "may be in the inbox, so it is not reported as not submitted"
             )
         return job_id
 
     def _state_command(self, job_id: str) -> str:
-        """Look for the job where it goes: inbox, running, then the end.
+        """Look for the job where it goes: inbox, given_back, running, done.
 
-        A job moves inbox -> running (one rename) -> done (written before
-        the running marker goes), so looking in that order cannot miss it.
         A waiting job of a drained or stopped entry is taken back with one
         rename to given_back/; if the rename fails a worker took the job
-        first, and it is looked for in running/ as usual.
+        first, and it is looked for in running/ as usual.  given_back comes
+        before running/ because a job that was given back stays given back
+        even when a stalled worker's running marker is still there; it
+        comes before done/ because a give back says the task goes back to
+        the queue, which is safer than trusting a result that raced it.
         """
         d = shlex.quote(self._dir())
         j = shlex.quote(job_id)
-        return (
+        return posix_sh(
             f"d={d}; j={j}; "
             'if [ -f "$d/inbox/$j" ]; then '
             'if [ -e "$d/control/drain" ] || [ -e "$d/control/stop" ]; then '
@@ -512,11 +565,11 @@ class Pilot(Machine):
             'if mv "$d/inbox/$j" "$d/given_back/$j" 2>/dev/null; then '
             'echo released > "$d/given_back/$j"; echo "given_back released"; exit 0; fi; '
             "else echo queued; exit 0; fi; fi; "
+            'if [ -f "$d/given_back/$j" ]; then echo "given_back $(cat "$d/given_back/$j")"; exit 0; fi; '
             'for f in "$d/running/$j".*; do [ -e "$f" ] || continue; '
             'w=${f##*/}; w=${w#"$j".}; w=${w%.*}; '
             'hb=$(cat "$d/workers/$w/heartbeat" 2>/dev/null | tr -s " \\n" "__"); '
             'echo "running $w ${hb:-none}"; exit 0; done; '
-            'if [ -f "$d/given_back/$j" ]; then echo "given_back $(cat "$d/given_back/$j")"; exit 0; fi; '
             'if [ -f "$d/done/$j" ]; then echo "done $(cat "$d/done/$j")"; exit 0; fi; '
             "echo missing"
         )
@@ -559,16 +612,59 @@ class Pilot(Machine):
             if words[1:2] == ["0"] and self.check_finish_tag(job):
                 return JobStatus.finished
             return JobStatus.terminated
-        count = self._missing.get(job_id, 0) + 1
-        self._missing[job_id] = count
-        if count < self.missing_limit:
+        first, count = self._missing.get(job_id, (None, 0))
+        now = time.monotonic()
+        if first is None:
+            first = now
+        self._missing[job_id] = (first, count + 1)
+        if count + 1 < self.missing_limit or now - first < self.missing_after:
             # not found anywhere this time: a shared file system can show a
-            # folder's old contents for a while, so only a job missing
-            # several checks in a row is gone
+            # folder's old contents for a while, and a job renaming itself
+            # between folders is out of sight for a moment; only one that
+            # stayed out of sight for missing_limit checks *and*
+            # missing_after seconds is gone
             if job.job_state in (JobStatus.running, JobStatus.waiting):
                 return job.job_state
             return JobStatus.waiting
+        self._give_back(job_id, "missing")
+        dlog.warning(
+            f"pilot job {job_id}: found in no folder for {now - first:.0f} s and "
+            f"{count + 1} checks; it is given back"
+        )
         return JobStatus.terminated
+
+    def given_back_ids(self, job_ids) -> dict:
+        """The given_back/<id> markers of these job ids, with one command.
+
+        The pool asks when it judges a batch, on whatever machine object
+        the entry has now: which jobs were taken back undone is written on
+        the cluster and must be read there, because the machine that saw
+        the give back may be gone (a reconnect, a restart).  Job ids with
+        no marker simply are not in the result.
+        """
+        ids = [str(job_id) for job_id in job_ids if str(job_id)]
+        if not ids:
+            return {}
+        d = shlex.quote(self._dir())
+        listing = " ".join(shlex.quote(job_id) for job_id in ids)
+        command = (
+            f"d={d}; for j in {listing}; do "
+            '[ -f "$d/given_back/$j" ] && '
+            'printf "%s\\t%s\\n" "$j" "$(head -n 1 "$d/given_back/$j")"; '
+            "done; exit 0"
+        )
+        ret, stdin, stdout, stderr = self.context.block_call(posix_sh(command))
+        if ret != 0:
+            raise RuntimeError(
+                f"could not read the give-back markers of {self._dir()}: "
+                f"{stderr.read().decode('utf-8')} return code {ret}"
+            )
+        found = {}
+        for line in stdout.read().decode("utf-8").splitlines():
+            job_id, _, reason = line.partition("\t")
+            if job_id:
+                found[job_id.strip()] = reason.strip()
+        return found
 
     def _give_back(self, job_id: str, reason: str) -> None:
         """Mark a running job taken back undone, and ask its worker (should
@@ -576,12 +672,19 @@ class Pilot(Machine):
         """
         d = self._dir()
         q = shlex.quote
-        self.context.block_call(
-            f"mkdir -p {q(d + '/given_back')} {q(d + '/cancel')} && "
-            f"{{ [ -e {q(d + '/given_back/' + job_id)} ] || "
-            f"echo {q(reason)} > {q(d + '/given_back/' + job_id)}; }} && "
-            f"touch {q(d + '/cancel/' + job_id)}"
+        ret, stdin, stdout, stderr = self.context.block_call(
+            posix_sh(
+                f"mkdir -p {q(d + '/given_back')} {q(d + '/cancel')} && "
+                f"{{ [ -e {q(d + '/given_back/' + job_id)} ] || "
+                f"echo {q(reason)} > {q(d + '/given_back/' + job_id)}; }} && "
+                f"touch {q(d + '/cancel/' + job_id)}"
+            )
         )
+        if ret != 0:
+            raise RuntimeError(
+                f"could not give pilot job {job_id} back in {d}: "
+                f"{stderr.read().decode('utf-8')} return code {ret}"
+            )
         self.given_back[job_id] = reason
 
     def check_finish_tag(self, job) -> bool:
@@ -595,10 +698,12 @@ class Pilot(Machine):
         d = self._dir()
         q = shlex.quote
         self.context.block_call(
-            f"mkdir -p {q(d + '/given_back')} {q(d + '/cancel')}; "
-            f"mv {q(d + '/inbox/' + job_id)} {q(d + '/given_back/' + job_id)} 2>/dev/null "
-            f"&& echo killed > {q(d + '/given_back/' + job_id)}; "
-            f"touch {q(d + '/cancel/' + job_id)}"
+            posix_sh(
+                f"mkdir -p {q(d + '/given_back')} {q(d + '/cancel')}; "
+                f"mv {q(d + '/inbox/' + job_id)} {q(d + '/given_back/' + job_id)} 2>/dev/null "
+                f"&& echo killed > {q(d + '/given_back/' + job_id)}; "
+                f"touch {q(d + '/cancel/' + job_id)}"
+            )
         )
 
 
