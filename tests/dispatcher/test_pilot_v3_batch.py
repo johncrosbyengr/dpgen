@@ -219,7 +219,6 @@ class TestPilotStateMachine(PilotTestBase):
         machine.context = Recorder()
         machine.do_submit(job)
         machine.check_status(job)
-        machine.given_back_ids([job.job_id])
         machine._give_back(job.job_id, "lost")
         machine.kill(job)
         self.assertTrue(recorded)
@@ -228,6 +227,9 @@ class TestPilotStateMachine(PilotTestBase):
             recorded,
         )
         self.assertTrue(machine._state_command(job.job_id).startswith("sh -c "))
+        recorded.clear()
+        machine.given_back_ids([job.job_id])
+        self.assertTrue(all(command.startswith("sh -c ") for command in recorded))
 
 
 class TestPoolOnPilotsV3(ManagerTestBase):
