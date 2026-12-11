@@ -480,16 +480,19 @@ class TestPilotBatchType(PilotTestBase):
 
     def test_a_job_found_nowhere_counts_as_gone_only_after_several_checks(self):
         """Review: one look that missed a job moving between folders made
-        it terminated, and its task ran again while it still ran.
+        it terminated, and its task ran again while it still ran.  Review 2
+        added the second half: checks alone are not enough, gone also needs
+        missing_after seconds, and then the job is given back, not failed.
         """
         d = self.shared()
         machine, sub = self.submitted(d, ["exit 0"])
         job = sub.belonging_jobs[0]
         (d / "inbox" / job.job_id).unlink()  # found nowhere from now on
         states = [machine.check_status(job).name for _ in range(3)]
-        self.assertNotEqual(states[0], "terminated")
-        self.assertNotEqual(states[1], "terminated")
-        self.assertEqual(states[2], "terminated")
+        self.assertNotIn("terminated", states)  # the checks say so, the time not yet
+        machine.missing_after = 0.0
+        self.assertEqual(machine.check_status(job).name, "terminated")
+        self.assertEqual((d / "given_back" / job.job_id).read_text().strip(), "missing")
 
     def test_drain_takes_a_waiting_job_back_in_one_move(self):
         d = self.shared()

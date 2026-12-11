@@ -63,6 +63,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 import dpdata
@@ -816,8 +817,14 @@ class _PoolDispatcher:
 
     def _note_waiting(self, queue) -> None:
         """Log, after WAIT_LOG_FIRST s and then every WAIT_LOG_EVERY s,
-        which entries the queued tasks wait for, and why.
+        which entries the queued tasks wait for, and why.  An empty queue
+        needs no note: with nothing queued, a stage waiting on a reopen-
+        pending batch is a restart waiting for an unreachable entry's
+        reconnect, not tasks that cannot be placed - and "0 tasks have
+        waited" would say the wrong thing about it.
         """
+        if not queue:
+            return
         now = time.time()
         if self._waiting_since is None:
             self._waiting_since, self._waiting_logged = now, None
@@ -848,22 +855,42 @@ class _PoolDispatcher:
             f"nothing running; {'; '.join(reasons) or 'no active entry takes them'}"
         )
 
-    @staticmethod
-    def _given_back_tasks(entry, submission, unfinished) -> set:
-        """The unfinished tasks whose pilot jobs were given back."""
+    def _given_back_tasks(self, entry, submission, unfinished) -> set:
+        """The unfinished tasks whose pilot jobs were taken back undone.
+
+        Read from the cluster, not from memory: a reconnect builds a new
+        machine object, dpdispatcher never asks a failed job's state again,
+        and after a restart nothing remembers the give back but the
+        markers themselves.  What this machine saw in memory is merged in
+        as well (a machine that read the state directly may know a marker
+        this read missed, never the other way round).
+        """
         if entry.pilot is None or not unfinished:
-            return set()
-        given_back = getattr(entry.machine, "given_back", None) or {}
-        if not given_back:
             return set()
         job_of = {}
         for job in submission.belonging_jobs:
             for task_obj in job.job_task_list:
                 job_of[os.path.normpath(task_obj.task_work_path)] = str(job.job_id)
+        known = dict(getattr(entry.machine, "given_back", None) or {})
+        ids = sorted(
+            {job_of.get(os.path.normpath(task)) for task in unfinished} - {None, ""}
+        )
+        read = getattr(entry.machine, "given_back_ids", None)
+        if ids and read is not None:
+            try:
+                known.update(read(ids))
+            except Exception as e:
+                # the read failed on the way to judging the batch: falling
+                # back to the in-memory notes may count one give back as a
+                # failure, which is what this method would do without the
+                # read at all; losing the batch would be worse
+                dlog.warning(
+                    f"{self.stage}: entry '{entry.name}': could not read the "
+                    f"give-back markers ({self._error_text(e)}); judging from "
+                    "what this machine saw"
+                )
         return {
-            task
-            for task in unfinished
-            if job_of.get(os.path.normpath(task)) in given_back
+            task for task in unfinished if job_of.get(os.path.normpath(task)) in known
         }
 
     def _capacity(self, entry) -> int:
@@ -1236,19 +1263,36 @@ class _PoolDispatcher:
         """Rebuild failed: the batch's jobs stay untouched on that machine
         - the warning names everything needed to cancel them - and its
         tasks count as one failed attempt and go back to the queue
-        (P3b rule 7).
+        (P3b rule 7).  A pilot entry is the exception its job ids allow:
+        its "jobs" are entries of the shared folder, and taking them back
+        there (inbox to given_back, cancel file) is a command the
+        dispatcher has and can run itself, best effort.
         """
         label = f"b{rec['batch']:04d}"
-        job_ids = ", ".join(rec["job_ids"]) or "none recorded"
-        dlog.warning(
-            f"{self.stage}: batch {label} on entry '{rec['entry']}' is dropped: "
-            f"{reason}. Its jobs are not touched - remote folder {rec['hash']}, "
-            f"job IDs: {job_ids}; cancel them if they are still queued. Its "
-            f"{len(rec['tasks'])} tasks are handed out again, counted as one "
-            "failed attempt."
-        )
-        self._record["in_flight"].remove(rec)
         entry = self._entry_by_name(rec["entry"])
+        if entry is not None and entry.pilot is not None and entry.machine is not None:
+            taken = self._take_pilot_jobs_back(entry, rec["job_ids"])
+            what = "its pilot jobs were taken back (stopped, and marked given back in the shared folder)"
+            if not taken:
+                what += ", or were to be if the entry answered; take them back by hand"
+            dlog.warning(
+                f"{self.stage}: batch {label} on entry '{rec['entry']}' is "
+                f"dropped: {reason}. {what}; their names "
+                f"({', '.join(rec['job_ids']) or 'none recorded'}) are pilot job "
+                "ids, not scheduler ids to cancel. Its "
+                f"{len(rec['tasks'])} tasks are handed out again, counted as one "
+                "failed attempt."
+            )
+        else:
+            job_ids = ", ".join(rec["job_ids"]) or "none recorded"
+            dlog.warning(
+                f"{self.stage}: batch {label} on entry '{rec['entry']}' is dropped: "
+                f"{reason}. Its jobs are not touched - remote folder {rec['hash']}, "
+                f"job IDs: {job_ids}; cancel them if they are still queued. Its "
+                f"{len(rec['tasks'])} tasks are handed out again, counted as one "
+                "failed attempt."
+            )
+        self._record["in_flight"].remove(rec)
         gave_up = []
         for task in rec["tasks"]:
             self._tried.setdefault(task, []).append(rec["entry"])
@@ -1260,6 +1304,48 @@ class _PoolDispatcher:
         self._write_record()
         if gave_up:
             raise RuntimeError(self._gave_up_message(gave_up))
+
+    def _take_pilot_jobs_back(self, entry, job_ids) -> bool:
+        """Ask a pilot entry to take these recorded jobs back: out of the
+        inbox into given_back, with a cancel file for a worker running one
+        (the kill of the batch type).  The commands run on a connection of
+        their own, never the entry's bound machine: that one may be mid-
+        reconnect, and commands belonging to no batch must not move any
+        batch's folder - the way the pilot manager's control connection
+        works.  Best effort: the entry is often exactly what went
+        unreachable.
+        """
+        try:
+            machine = self._load_machine(entry)
+            if not getattr(machine.context, "remote_root", None):
+                # commands with absolute paths run wherever the connection
+                # starts; a local context starts nowhere until bound
+                machine.context.remote_root = machine.context.temp_remote_root
+        except Exception as e:
+            dlog.warning(
+                f"{self.stage}: entry '{entry.name}': no connection to take "
+                f"its pilot jobs back ({self._error_text(e)})"
+            )
+            return False
+        took_all = True
+        try:
+            for job_id in job_ids:
+                try:
+                    machine.kill(SimpleNamespace(job_id=job_id))
+                except Exception as e:
+                    took_all = False
+                    dlog.debug(
+                        f"{self.stage}: entry '{entry.name}': pilot job {job_id} "
+                        f"could not be taken back: {self._error_text(e)}"
+                    )
+        finally:
+            close = getattr(getattr(machine, "context", None), "close", None)
+            if close is not None:
+                try:
+                    close()
+                except Exception:  # noqa: S110 - closing is best effort
+                    pass
+        return took_all
 
     def _setup_error(self, entry, error) -> str:
         """Why the stage stops when an entry's machine cannot be set up."""
@@ -1786,9 +1872,18 @@ class _PoolDispatcher:
         A failing job's stderr excerpt, as P3a-fix1's
         `try_download_error_info` left it in the stage folder; for jobs
         that succeeded but delivered nothing (or whose task_check said
-        no), a sentence saying so.
+        no), a sentence saying so.  Only the jobs holding one of
+        `unfinished`'s tasks are considered: a job given back (a release,
+        a lost worker) is terminated too, and must never become the
+        entry's "last error" through it.
         """
+        wanted = {os.path.normpath(task) for task in unfinished}
         for job in reversed(submission.belonging_jobs):
+            if not any(
+                os.path.normpath(task_obj.task_work_path) in wanted
+                for task_obj in job.job_task_list
+            ):
+                continue
             if job.job_state in (JobStatus.failed, JobStatus.terminated):
                 path = os.path.join(self.stage_dir, job.job_hash + "_last_err_file")
                 try:
