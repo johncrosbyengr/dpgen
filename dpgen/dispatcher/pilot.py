@@ -623,6 +623,7 @@ class _Worker:
     exited: bool
     reason: str
     lived: float | None  # seconds from start to end, on the worker's clock
+    # (its last heartbeat ends the life when it never wrote `ended`)
 
 
 @dataclass
@@ -787,7 +788,6 @@ class PilotManager:
                     f"pilot manager: its round did not end within "
                     f"{self.stop_timeout:.0f} s; stopping without it"
                 )
-            self._thread = None
         if _ACTIVE is self:
             _ACTIVE = None
         if not final:
@@ -837,6 +837,10 @@ class PilotManager:
         self._write_record()
 
     def _tick_entry(self, entry: _PilotEntry) -> None:
+        # a round that wakes up during (or after) a stop must change
+        # nothing: it would submit pilots the final stop has just cleared
+        if self._stop.is_set():
+            return
         if entry.control is None:
             entry.control = self._control_machine(entry)
         if not entry.prepared:
@@ -844,22 +848,35 @@ class PilotManager:
             entry.prepared = True
         self._requests(entry)
         # dpgen's heartbeat (it only has to change) and the entry's drain
-        # state, every round, so a lost write is made good the next one
+        # state, every round, so a lost write is made good the next one.
+        # A halted entry drains too: its inbox jobs must come back to the
+        # pool, or a batch in flight waits on them for ever.
         drain = self._q(entry, "control/drain")
         self._call(
             entry,
             f"echo {shlex.quote(uuid.uuid4().hex)} > {self._q(entry, '.head_heartbeat.tmp')} && "
             f"mv -f {self._q(entry, '.head_heartbeat.tmp')} {self._q(entry, 'head_heartbeat')} && "
-            + (f"touch {drain}" if entry.released else f"rm -f {drain}"),
+            + (
+                f"touch {drain}" if entry.released or entry.halted else f"rm -f {drain}"
+            ),
         )
         entry.workers = self._read_workers(entry)
+        # a tracked worker that has served its time washes the entry clean:
+        # quick ends only count when they come in a row
+        if any(
+            wid in entry.pilots and worker.alive and (worker.lived or 0) >= QUICK_END
+            for wid, worker in entry.workers.items()
+        ):
+            entry.quick_ends = 0
         self._drain_strangers(entry)
         self._retire_extras(entry)
         for pilot in list(entry.pilots.values()):
+            if self._stop.is_set():
+                return
             self._check_pilot(entry, pilot)
         if not entry.released and not entry.halted:
             for _ in range(max(0, entry.max_jobs - len(entry.pilots))):
-                if entry.halted:
+                if self._stop.is_set() or entry.halted:
                     break
                 self._submit_pilot(entry)
         ready = sum(
@@ -913,7 +930,9 @@ class PilotManager:
 
     @staticmethod
     def _call_on(machine, command: str) -> str:
-        ret, stdin, stdout, stderr = machine.context.block_call(command)
+        # these commands are POSIX sh, and a remote context runs them in
+        # the account's login shell, which need not be one
+        ret, stdin, stdout, stderr = machine.context.block_call(posix_sh(command))
         if ret != 0:
             raise RuntimeError(
                 f"command failed on the machine (return code {ret}): "
@@ -929,7 +948,11 @@ class PilotManager:
 
         A run starts without the stop requests of an earlier one: a stop
         file left by an interrupted final stop would end every new pilot
-        at once.
+        at once.  Only the id files of pilots this run adopts are cleared
+        (their workers are the same ones): ids are never reused, and a
+        pilot this run dropped must stay drained.  The settings files land
+        atomically (a tmp file and a `mv`), so a starting worker never
+        sources half of one.
         """
         lines = [
             f"SLOTS={entry.slots}",
@@ -952,16 +975,25 @@ class PilotManager:
                     "slot_env",
                 )
             ),
-            f"printf %s {shlex.quote(chr(10).join(lines) + chr(10))} > {self._q(entry, 'config')}",
+            f"printf %s {shlex.quote(chr(10).join(lines) + chr(10))} "
+            f"> {self._q(entry, 'config.tmp')} && "
+            f"mv -f {self._q(entry, 'config.tmp')} {self._q(entry, 'config')}",
             f"rm -f {self._q(entry, 'slot_env')}/* {self._q(entry, 'control')}/stop "
-            f"{self._q(entry, 'control')}/stop.* {self._q(entry, 'control')}/drain.*",
+            + " ".join(
+                f"{self._q(entry, 'control/stop.' + pid)} "
+                f"{self._q(entry, 'control/drain.' + pid)}"
+                for pid in sorted(entry.pilots)
+            ),
         ]
         for k, env in enumerate(entry.slot_env):
             text = "".join(
                 f"{name}={shlex.quote(str(value))}\n" for name, value in env.items()
             )
             commands.append(
-                f"printf %s {shlex.quote(text)} > {self._q(entry, 'slot_env/' + str(k))}"
+                f"printf %s {shlex.quote(text)} > "
+                f"{self._q(entry, 'slot_env/tmp.' + str(k))} && "
+                f"mv -f {self._q(entry, 'slot_env/tmp.' + str(k))} "
+                f"{self._q(entry, 'slot_env/' + str(k))}"
             )
         self._call(entry, " && ".join(commands))
 
@@ -991,7 +1023,11 @@ class PilotManager:
             for pilot in list(entry.pilots.values()):
                 pilot.submission.update_submission_state()
                 if self._job_state(pilot) == JobStatus.waiting:
-                    self._kill_pilot(entry, pilot)
+                    # a pilot that cannot be cancelled keeps its worker, and
+                    # the worker is drained: it finishes its jobs and exits
+                    self._kill_pilot(
+                        entry, pilot, on_failure="its worker drains instead"
+                    )
             dlog.info(
                 f"pilots of entry '{entry.name}' released: they finish their "
                 "jobs and exit, and get no replacement until resumed"
@@ -1031,8 +1067,13 @@ class PilotManager:
                 (entry.name, wid), "" if beat == "none" else beat
             )
             lived = None
-            if started.isdigit() and ended.isdigit():
-                lived = int(ended) - int(started)
+            if started.isdigit():
+                if ended.isdigit():
+                    lived = int(ended) - int(started)
+                elif beat.split("_", 1)[0].isdigit():
+                    # a SIGKILLed worker writes no `ended`: its last
+                    # heartbeat marks the end of its life, on its own clock
+                    lived = int(beat.split("_", 1)[0]) - int(started)
             workers[wid] = _Worker(
                 alive=not exited and silent <= self.dead_after,
                 slots=int(slots) if slots.isdigit() else 1,
@@ -1058,8 +1099,29 @@ class PilotManager:
                 "pilot this run tracks; it finishes its jobs and exits"
             )
 
+    def _drain_now(self, entry: _PilotEntry, wid: str) -> None:
+        """Ask worker ``wid`` to drain at once, best effort.  Ids are never
+        reused, so the file does no harm once written; should the write
+        fail, :meth:`_drain_strangers` asks again next round.
+        """
+        control = None
+        try:
+            control = entry.control or self._control_machine(entry)
+            self._call_on(control, f"touch {self._q(entry, 'control/drain.' + wid)}")
+        except Exception:  # noqa: S110 - the stranger drain tries again
+            pass
+        finally:
+            if entry.control is None and control is not None:
+                self._close(control)
+
     def _submission(self, entry: _PilotEntry, pilot: _PilotJob):
-        """The pilot's dpdispatcher submission; the same for the same pilot."""
+        """The pilot's dpdispatcher submission; the same for the same pilot.
+
+        The task command carries a short hash of the settings the workers
+        of this round use (:meth:`_spec_hash`), so the submission hash
+        changes with them and a pilot submitted with old settings is not
+        adopted after a restart.
+        """
         local_dir = os.path.join(entry.local_dir, pilot.id)
         task_dir = os.path.join(local_dir, pilot.id)
         os.makedirs(task_dir, exist_ok=True)
@@ -1068,7 +1130,10 @@ class PilotManager:
         resources = dict(entry.resources)
         resources["group_size"] = 1
         task = Task(
-            command=f"bash {WORKER_NAME} {shlex.quote(entry.shared_dir)} {pilot.id}",
+            command=(
+                f"env DPGEN_PILOT_SPEC={self._spec_hash(entry)} "
+                f"bash {WORKER_NAME} {shlex.quote(entry.shared_dir)} {pilot.id}"
+            ),
             task_work_path=pilot.id,
             forward_files=[WORKER_NAME],
             backward_files=[],
@@ -1083,6 +1148,22 @@ class PilotManager:
         )
         submission.generate_jobs()
         return submission
+
+    def _spec_hash(self, entry: _PilotEntry) -> str:
+        """Short hash of everything a worker reads but its own id: the
+        settings that make an adopted pilot a different kind of pilot.
+        """
+        spec = json.dumps(
+            {
+                "slots": entry.slots,
+                "slot_env": entry.slot_env,
+                "poll": self.poll,
+                "head_timeout": int(self.head_timeout),
+                "kill_grace": int(self.kill_grace),
+            },
+            sort_keys=True,
+        )
+        return hashlib.sha1(spec.encode("utf-8")).hexdigest()[:12]  # noqa: S324
 
     def _quick_end(self, entry: _PilotEntry, what: str) -> None:
         entry.quick_ends += 1
@@ -1121,6 +1202,7 @@ class PilotManager:
                 raise RuntimeError("the scheduler gave no job id")
         except Exception as e:
             entry.pilots.pop(pilot.id, None)
+            self._drain_now(entry, pilot.id)
             self._close(pilot.machine)
             self._write_record()
             dlog.warning(
@@ -1149,6 +1231,7 @@ class PilotManager:
                     "changed since it was submitted; it is not adopted and its "
                     "worker is drained"
                 )
+                self._drain_now(entry, pilot.id)
                 self._close(pilot.machine)
                 return
             pilot.submission.try_recover_from_json()
@@ -1158,6 +1241,7 @@ class PilotManager:
                 f"pilots of entry '{entry.name}': pilot {pilot.id} could not be "
                 f"reattached ({type(e).__name__}: {e}); its worker is drained"
             )
+            self._drain_now(entry, pilot.id)
             self._close(pilot.machine)
             return
         if self._job_state(pilot) in (
@@ -1168,6 +1252,7 @@ class PilotManager:
             entry.pilots[pilot.id] = pilot
             dlog.info(f"pilots of entry '{entry.name}': pilot {pilot.id} adopted")
         else:
+            self._drain_now(entry, pilot.id)
             self._close(pilot.machine)
 
     @staticmethod
@@ -1193,11 +1278,15 @@ class PilotManager:
                 # file system): replace it
                 self._end_stuck(entry, pilot, "its worker went silent")
             return
-        # the pilot's job ended (or was never submitted: forget it)
+        if state not in (JobStatus.finished, JobStatus.terminated, JobStatus.failed):
+            # nothing certain (an `unknown` from a scheduler between states,
+            # say): keep the pilot as it is and ask again next round
+            return
+        # the pilot's job ended
         reason = worker.reason if worker is not None and worker.exited else ""
-        expected = pilot.id in entry.retiring or (
-            reason == "drained" and entry.released
-        )
+        # "drained" is an end the manager asked for, whatever the entry's
+        # state says now (it may have changed while the worker ended)
+        expected = pilot.id in entry.retiring or reason == "drained"
         del entry.pilots[pilot.id]
         entry.retiring.discard(pilot.id)
         if expected:
@@ -1223,7 +1312,10 @@ class PilotManager:
             f"pilots of entry '{entry.name}': pilot {pilot.id} is stopped: {why}; "
             f"its folder, with pilot.log, is {self._remote_folder(pilot)}"
         )
-        if self._kill_pilot(entry, pilot, clean=False):
+        if not self._kill_pilot(entry, pilot, clean=False):
+            return
+        worker = entry.workers.get(pilot.id)
+        if worker is None or worker.lived is None or worker.lived < QUICK_END:
             self._quick_end(entry, f"pilot {pilot.id}: {why}")
 
     @staticmethod
@@ -1243,7 +1335,13 @@ class PilotManager:
             pass
         self._close(pilot.machine)
 
-    def _kill_pilot(self, entry: _PilotEntry, pilot: _PilotJob, clean=True) -> bool:
+    def _kill_pilot(
+        self,
+        entry: _PilotEntry,
+        pilot: _PilotJob,
+        clean=True,
+        on_failure: str = "trying again next round",
+    ) -> bool:
         """Cancel the pilot's job.  It stays tracked when that fails, so
         it is neither forgotten nor replaced while it may hold a node.
         """
@@ -1254,7 +1352,7 @@ class PilotManager:
         except Exception as e:
             dlog.warning(
                 f"pilots of entry '{entry.name}': could not stop pilot {pilot.id} "
-                f"(job {job.job_id}): {e}; trying again next round"
+                f"(job {job.job_id}): {e}; {on_failure}"
             )
             entry.retiring.add(pilot.id)
             return False
@@ -1267,8 +1365,9 @@ class PilotManager:
         return True
 
     def _finish_entry(self, entry: _PilotEntry, fresh: bool = False) -> None:
-        """The run is over: stop every worker, cancel queued pilots, wait
-        for the workers to exit, remove the shared folder.
+        """The run is over: stop every worker, cancel every pilot that ends
+        up still queued or running, wait for the workers to exit, remove
+        the shared folder.
 
         ``fresh``: the manager's thread may still hold its connections
         (a hung round), so only a new control connection is used and
@@ -1303,6 +1402,19 @@ class PilotManager:
             if not any(worker.alive for worker in workers.values()):
                 break
             time.sleep(min(self.poll, 5))
+        if not fresh:
+            # the run is over: cancel every pilot that still holds a node,
+            # in particular one whose worker never started, whose job would
+            # go on running with nobody reading `control/stop`
+            for pilot in list(entry.pilots.values()):
+                try:
+                    pilot.submission.update_submission_state()
+                except Exception:  # noqa: S110 - the cancel below reports it
+                    pass
+                if self._job_state(pilot) in (JobStatus.waiting, JobStatus.running):
+                    entry.retiring.add(pilot.id)
+                    if not self._kill_pilot(entry, pilot):
+                        raise RuntimeError(f"pilot {pilot.id} could not be cancelled")
         self._call(entry, f"rm -rf {shlex.quote(entry.shared_dir)}", control)
         if not fresh:
             for pilot in list(entry.pilots.values()):
@@ -1325,8 +1437,12 @@ class PilotManager:
         return os.path.join(self.local_root, RECORD_NAME)
 
     def _write_record(self, stopped: bool = False) -> None:
+        if self._stop.is_set() and threading.current_thread() is self._thread:
+            # a round that woke up inside the final stop must not make the
+            # ended run look alive again
+            return
         data = {
-            "version": 1,
+            "version": 2,
             "run_id": run_id(self.run_dir),
             "stopped": stopped,
             "entries": {
@@ -1361,24 +1477,128 @@ class PilotManager:
             return
         with open(path) as fp:
             data = json.load(fp)
+        stopped = data.get("stopped")
+        version_ok = data.get("version") == 2
+        if not version_ok and not stopped:
+            dlog.warning(
+                f"pilots: the record here is version {data.get('version')!r}, "
+                "not 2; none of its pilots are adopted, and their workers are "
+                "asked to stop"
+            )
         for name, saved in data.get("entries", {}).items():
             entry = self.entries.get(name)
             if entry is None:
+                records = saved.get("pilots", [])
+                if records and not stopped:
+                    ids = ", ".join(str(p.get("job_id") or "?") for p in records)
+                    dlog.warning(
+                        f"pilots of entry '{name}': it is no longer a pilot "
+                        "entry of this run; cancel these jobs by hand if they "
+                        f"still run: {ids} (shared folder "
+                        f"{saved.get('shared_dir')})"
+                    )
                 continue
             # numbering goes on, so a pilot folder or worker id is never reused
             entry.next = int(saved.get("next", 1))
-            if data.get("stopped"):
+            if stopped:
                 continue  # the last run ended normally: its pilots are gone
-            for record in saved.get("pilots", []):
-                self._adopt(entry, record)
-            # fewer pilots wanted than adopted: drain the newest extras
-            extra = sorted(entry.pilots)[entry.max_jobs :]
-            for pid in extra:
-                entry.retiring.add(pid)
-                dlog.info(
-                    f"pilots of entry '{name}': pilot {pid} is more than max_jobs "
-                    f"{entry.max_jobs}; it finishes its jobs and exits"
+            saved_dir = saved.get("shared_dir")
+            records = saved.get("pilots", [])
+            if not version_ok:
+                self._stop_saved_workers(
+                    entry,
+                    saved_dir,
+                    records,
+                    f"an older dpgen wrote it (version {data.get('version')!r})",
                 )
+                continue
+            if saved_dir and saved_dir != entry.shared_dir:
+                # the entry's machine changed under the run: those workers
+                # watch the old folder; this run makes its own pilots
+                self._stop_saved_workers(
+                    entry,
+                    saved_dir,
+                    records,
+                    "the entry's shared folder changed",
+                )
+                continue
+            for record in records:
+                self._adopt(entry, record)
+            # more pilots adopted than max_jobs: drain the queued (waiting)
+            # ones first, then the newest, and keep the running ones
+            extra = len(entry.pilots) - entry.max_jobs
+            if extra > 0:
+                states = {
+                    pid: self._job_state(pilot) for pid, pilot in entry.pilots.items()
+                }
+                waiting = sorted(
+                    (
+                        pid
+                        for pid in entry.pilots
+                        if states.get(pid) == JobStatus.waiting
+                    ),
+                    key=lambda pid: int(pid[1:]),
+                )
+                rest = sorted(
+                    (
+                        pid
+                        for pid in entry.pilots
+                        if states.get(pid) != JobStatus.waiting
+                    ),
+                    key=lambda pid: int(pid[1:]),
+                    reverse=True,
+                )
+                for pid in (waiting + rest)[:extra]:
+                    entry.retiring.add(pid)
+                    dlog.info(
+                        f"pilots of entry '{name}': pilot {pid} is more than "
+                        f"max_jobs {entry.max_jobs}; it finishes its jobs and exits"
+                    )
+
+    def _stop_saved_workers(
+        self, entry: _PilotEntry, saved_dir: str | None, records: list, why: str
+    ) -> None:
+        """Ask the workers of a record this run does not adopt to stop:
+        they honour `control/stop.<id>` in the folder the record names,
+        which is not necessarily the folder this run uses.
+        """
+        if not records:
+            return
+        if not saved_dir:
+            dlog.warning(
+                f"pilots of entry '{entry.name}': {why}; stop their workers "
+                "by hand if they run"
+            )
+            return
+        ids = ", ".join(str(record["id"]) for record in records)
+        dlog.warning(
+            f"pilots of entry '{entry.name}': {why}; pilot {ids} is not "
+            f"adopted and its worker is asked to stop in {saved_dir}"
+        )
+        files = " ".join(
+            shlex.quote(posixpath.join(saved_dir, "control", f"stop.{r['id']}"))
+            for r in records
+        )
+        control = entry.control
+        own = control is None
+        try:
+            if own:
+                control = self._control_machine(entry)
+            self._call_on(
+                control,
+                f"if [ -d {shlex.quote(saved_dir)} ]; then mkdir -p "
+                f"{shlex.quote(posixpath.join(saved_dir, 'control'))} && "
+                f"touch {files}; fi",
+            )
+        except Exception as e:
+            dlog.warning(
+                f"pilots of entry '{entry.name}': could not command the "
+                f"workers in {saved_dir} ({type(e).__name__}: {e}); stop "
+                "those pilots by hand if they run"
+            )
+        finally:
+            if own and control is not None:
+                self._close(control)
 
     def _retire_extras(self, entry: _PilotEntry) -> None:
         for pid in sorted(entry.retiring):

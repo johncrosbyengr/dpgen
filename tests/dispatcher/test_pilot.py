@@ -1307,10 +1307,14 @@ class TestPilotsCommand(unittest.TestCase):
         }
 
     def test_release_without_an_entry_names_the_entries(self):
+        record = {
+            "stopped": False,
+            "entries": {"alpha": {"released": False, "halted": False, "pilots": []}},
+        }
         with self.assertRaises(SystemExit) as ctx:
-            self.command("release", record=self.record())
+            self.command("release", record=record)
         self.assertIn("name the pilot entry", str(ctx.exception.code))
-        self.assertIn("a", str(ctx.exception.code))
+        self.assertIn("alpha", str(ctx.exception.code))
 
     def test_status_shows_a_halted_entry(self):
         out = self.command("status", record=self.record(halted=True))
