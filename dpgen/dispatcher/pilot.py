@@ -102,6 +102,7 @@ D=$1
 ID=$2
 . "$D/config" || exit 2
 : "${KILL_GRACE:=30}"
+KILL_GRACE=${KILL_GRACE%%.*}  # whole seconds; the stop timing below is in milliseconds
 W="$D/workers/$ID"
 mkdir -p "$W" "$D/inbox" "$D/running" "$D/done" "$D/cancel" "$D/control" || exit 2
 set -m  # every job in a process group of its own, so it can be stopped whole
@@ -113,13 +114,29 @@ echo "$START" > "$W/started"
 PIDS=()
 JOBS=()
 TERM_AT=()
-for ((k = 0; k < SLOTS; k++)); do PIDS[k]=""; JOBS[k]=""; TERM_AT[k]=""; done
+FILED=()  # a slot's job whose result is filed already, though its processes are not gone
+for ((k = 0; k < SLOTS; k++)); do PIDS[k]=""; JOBS[k]=""; TERM_AT[k]=""; FILED[k]=""; done
 HEAD_LAST=""      # dpgen's heartbeat as last read
 HEAD_SEEN=$START  # when it last changed, by this node's clock
 GONE=0            # rounds in a row the shared folder was missing
 ROUND=0
 
 log() { echo "$(date '+%F %T') worker $ID: $*"; }
+
+# milliseconds on this node's monotonic clock, for timing a job's stop: the
+# wall clock jumps (and whole seconds alone are a coarse grace), while a
+# stopping slot must be watched to the tenth of a second
+clock() {
+    local up int frac
+    if read -r up _ < /proc/uptime; then
+        int=${up%.*}
+        frac=${up#*.}
+        frac=${frac}000
+        echo $((int * 1000 + 10#${frac:0:3}))
+    else
+        echo $(($(date +%s) * 1000))  # not Linux: seconds will do
+    fi
+}
 
 # job control gives each job a process group whose id is its pid; without
 # it (an odd shell) the job's own pid is all there is to watch and stop
@@ -129,6 +146,11 @@ probe=$!
 if [ "$(ps -o pgid= -p "$probe" 2>/dev/null | tr -d ' ')" = "$probe" ]; then GROUPS_OK=1; fi
 kill "$probe" 2>/dev/null
 wait "$probe" 2>/dev/null
+if [ "$GROUPS_OK" = 1 ]; then
+    log "process groups: on"
+else
+    log "process groups: OFF (a stopped job's child processes may outlive it)"
+fi
 
 alive() {  # pid: does anything of that job still run?
     if [ "$GROUPS_OK" = 1 ]; then kill -0 -- "-$1" 2>/dev/null; else kill -0 "$1" 2>/dev/null; fi
@@ -150,22 +172,50 @@ file_done() {  # job exit-code: the result, once; an earlier one is kept
     echo "$2" > "$D/done/.$1.tmp" && mv -f "$D/done/.$1.tmp" "$D/done/$1"
 }
 
-finish() {  # slot exit-code: file the job's result and free the slot
-    local k=$1 code=$2 job=${JOBS[$1]}
+give_back() {  # job reason: take an undone job back, once; dpgen runs it again
+    [ -e "$D/done/$1" ] && return 0
+    [ -e "$D/given_back/$1" ] && return 0
+    mkdir -p "$D/given_back" 2>/dev/null
+    echo "$2" > "$D/given_back/.$1.tmp" && mv -f "$D/given_back/.$1.tmp" "$D/given_back/$1"
+}
+
+file_result() {  # slot: file the job's code once its script returned, and let
+    # dpgen use it; the slot itself waits for the job's processes (a process
+    # stuck in the kernel must not hold the result up, nor may it be lost)
+    local k=$1 job=${JOBS[$1]} code
+    [ -n "$job" ] || return 0
+    [ -z "${FILED[k]}" ] || return 0
+    code=$(result "$job")
+    [ -n "$code" ] || return 0
     file_done "$job" "$code"
-    rm -f "$D/running/$job.$ID.$k" "$D/running/.code.$job" "$D/cancel/$job"
+    FILED[k]=$code
+    rm -f "$D/running/$job.$ID.$k" "$D/running/.code.$job"
     log "job $job (slot $k) ended with exit code $code"
+}
+
+free_slot() {  # slot: forget its job; its end is marked by now
+    local k=$1 job=${JOBS[$1]}
+    rm -f "$D/running/$job.$ID.$k" "$D/running/.code.$job" "$D/cancel/$job"
     PIDS[k]=""
     JOBS[k]=""
     TERM_AT[k]=""
+    FILED[k]=""
 }
 
-stop_slot() {  # slot now: TERM the job, KILL it after KILL_GRACE
-    local k=$1 now=$2
+finish() {  # slot exit-code: file the job's result and free the slot
+    local k=$1
+    file_done "${JOBS[$1]}" "$2"
+    log "job ${JOBS[$1]} (slot $k) ended with exit code $2"
+    free_slot "$k"
+}
+
+stop_slot() {  # slot: TERM the job once, KILL it KILL_GRACE seconds later
+    local k=$1 now
+    now=$(clock)
     if [ -z "${TERM_AT[k]}" ]; then
         TERM_AT[k]=$now
         signal "${PIDS[k]}" TERM
-    elif [ $((now - TERM_AT[k])) -ge "$KILL_GRACE" ]; then
+    elif [ $((now - TERM_AT[k])) -ge $((KILL_GRACE * 1000)) ]; then
         signal "${PIDS[k]}" KILL
     fi
 }
@@ -176,20 +226,48 @@ busy() {
     return 1
 }
 
-shutdown() {  # reason: stop every job (a finished one keeps its result), exit
-    local k t0 left code
+clean_stray() {  # settle the running markers of this worker's name no slot runs
+    # A marker can outlive the job it claims: the reply to the claiming `mv`
+    # was lost, or a worker of the same name (the same pilot job run again
+    # after a node failure) died with its jobs.  Nobody runs them, so they
+    # would read "running" for ever under a live heartbeat and hang their
+    # batch: file the code the script left, else give the job back.
+    local f b job k code
+    for f in "$D"/running/*."$ID".*; do
+        [ -e "$f" ] || continue
+        b=${f##*/}
+        job=${b%%.*}
+        k=${b#"$job.$ID."}
+        [ -n "$job" ] || continue
+        if [ -n "${PIDS[k]}" ] && [ "${JOBS[k]}" = "$job" ]; then
+            continue  # this worker does run it in that slot
+        fi
+        code=$(result "$job")
+        if [ -n "$code" ]; then
+            file_done "$job" "$code"
+            log "job $job was left in running/ by $ID: filed with its exit code $code"
+        else
+            give_back "$job" lost
+            log "job $job was left in running/ by $ID: given back (lost)"
+        fi
+        rm -f "$f" "$D/running/.code.$job"
+    done
+}
+
+shutdown() {  # reason: stop every job and exit; see below who gets its result
+    local k t0 left code job
     trap '' TERM INT HUP
     for ((k = 0; k < SLOTS; k++)); do
         [ -n "${PIDS[k]}" ] && signal "${PIDS[k]}" TERM
     done
-    t0=$(date +%s)
+    t0=$(clock)
     while :; do
         left=0
         for ((k = 0; k < SLOTS; k++)); do
             [ -n "${PIDS[k]}" ] && alive "${PIDS[k]}" && left=1
         done
         [ "$left" = 0 ] && break
-        if [ $(($(date +%s) - t0)) -ge "$KILL_GRACE" ]; then
+        if [ $(($(clock) - t0)) -ge $((KILL_GRACE * 1000)) ]; then
             for ((k = 0; k < SLOTS; k++)); do
                 [ -n "${PIDS[k]}" ] && signal "${PIDS[k]}" KILL
             done
@@ -201,8 +279,22 @@ shutdown() {  # reason: stop every job (a finished one keeps its result), exit
     for ((k = 0; k < SLOTS; k++)); do
         [ -n "${PIDS[k]}" ] || continue
         wait "${PIDS[k]}" 2>/dev/null
-        code=$(result "${JOBS[k]}")
-        finish "$k" "${code:-143}"
+        job=${JOBS[k]}
+        code=$(result "$job")
+        if [ -n "${FILED[k]}" ]; then
+            free_slot "$k"  # its result is filed; only its processes lingered
+        elif [ -n "$code" ]; then
+            finish "$k" "$code"
+        elif [ -e "$D/cancel/$job" ]; then
+            finish "$k" 143
+        else
+            # dpgen never asked for this job to stop: the pilot did (its
+            # walltime, a qdel).  Nothing went wrong with the job or with the
+            # machine, so the job is given back and runs again elsewhere.
+            give_back "$job" "pilot stopped: $1"
+            log "job $job (slot $k) given back: pilot stopped: $1"
+            free_slot "$k"
+        fi
     done
     date +%s > "$W/ended" 2>/dev/null
     echo "$1" > "$W/exited" 2>/dev/null
@@ -216,6 +308,7 @@ start() {  # slot job
     { read -r dir; read -r script; } < "$D/running/$job.$ID.$k"
     JOBS[k]=$job
     TERM_AT[k]=""
+    FILED[k]=""
     (
         if cd "$dir"; then
             if [ -f "$D/slot_env/$k" ]; then set -a; . "$D/slot_env/$k"; set +a; fi
@@ -230,34 +323,33 @@ start() {  # slot job
     log "job $job (slot $k) started in $dir"
 }
 
-reap() {  # slot now: free the slot once every process of its job is gone
-    local k=$1 now=$2 job=${JOBS[$1]} pid=${PIDS[$1]} code
+reap() {  # slot: file the result as soon as it is there, free the slot once
+    # every process of its job is gone (a left-over process gets a TERM, then
+    # a KILL after KILL_GRACE, as a cancelled job does)
+    local k=$1 job=${JOBS[$1]} pid=${PIDS[$1]}
+    file_result "$k"
     if alive "$pid"; then
         # cancelled, or the job's script returned and left processes behind
-        if [ -e "$D/cancel/$job" ] || [ -f "$D/running/.code.$job" ]; then
-            stop_slot "$k" "$now"
+        if [ -e "$D/cancel/$job" ] || [ -n "${FILED[k]}" ]; then
+            stop_slot "$k"
         fi
         return 0
     fi
     wait "$pid" 2>/dev/null
-    code=$(result "$job")
-    if [ -z "$code" ]; then
-        if [ -e "$D/cancel/$job" ]; then code=143; else code=255; fi
+    [ -n "${FILED[k]}" ] || file_result "$k"
+    if [ -n "${FILED[k]}" ]; then
+        free_slot "$k"  # the result was filed while its processes were still there
+    elif [ -e "$D/cancel/$job" ]; then
+        finish "$k" 143
+    else
+        finish "$k" 255  # the script died without leaving a code: it never ran
     fi
-    finish "$k" "$code"
 }
 
 # a job a dead worker of the same name left behind (the scheduler can run
-# the same pilot job again after a node failure) is not ours: file it
-for f in "$D"/running/*."$ID".*; do
-    [ -e "$f" ] || continue
-    b=${f##*/}
-    job=${b%%.*}
-    code=$(result "$job")
-    file_done "$job" "${code:-255}"
-    rm -f "$f" "$D/running/.code.$job"
-    log "job $job was left running by an earlier worker $ID: filed as ${code:-255}"
-done
+# the same pilot job again after a node failure) is not ours: settle it, and
+# keep doing it every round for the markers that turn up later
+clean_stray
 
 log "starts on $(hostname) with $SLOTS slots"
 while :; do
@@ -275,8 +367,9 @@ while :; do
     ROUND=$((ROUND + 1))
     echo "$now $ROUND" > "$W/.heartbeat.tmp" && mv -f "$W/.heartbeat.tmp" "$W/heartbeat"
     for ((k = 0; k < SLOTS; k++)); do
-        [ -n "${PIDS[k]}" ] && reap "$k" "$now"
+        [ -n "${PIDS[k]}" ] && reap "$k"
     done
+    clean_stray
     if [ -e "$D/control/stop" ] || [ -e "$D/control/stop.$ID" ]; then
         shutdown stopped
     fi

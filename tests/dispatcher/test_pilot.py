@@ -185,13 +185,21 @@ class TestWorker(PilotTestBase):
         self.assertTrue(wait_for(lambda: not _alive(child), timeout=5))
 
     def test_term_stops_jobs_and_records_why(self):
+        """Review: a pilot that is stopped (its walltime, a `qdel`) filed its
+        running job as exit 143, which the pool counted as a failure of the
+        task and of the machine.  A job nobody asked about is given back.
+        """
         d = self.shared()
         folder = self.job(d, "long", "sleep 300 & echo $! > child.pid; wait")
         proc = self.start_worker(d)
         self.assertTrue(wait_for(lambda: (folder / "child.pid").exists()))
         proc.terminate()  # what a scheduler's job kill sends first
         proc.wait(timeout=10)
-        self.assertEqual(self.done(d, "long"), "143")
+        self.assertIsNone(self.done(d, "long"))
+        self.assertEqual(
+            (d / "given_back" / "long").read_text().strip(), "pilot stopped: terminated"
+        )
+        self.assertEqual(list((d / "running").iterdir()), [])
         self.assertEqual(
             (d / "workers" / "w1" / "exited").read_text().strip(), "terminated"
         )
@@ -266,15 +274,17 @@ class TestWorker(PilotTestBase):
         self.assertEqual(self.done(d, "quick"), "0")
 
     def test_leftover_marker_of_the_same_worker_name_is_filed(self):
-        """Review: a scheduler can run a pilot again after a node failure;
-        the job its dead predecessor left in running/ is filed as lost,
-        instead of looking alive for ever under the new heartbeat.
+        """Review: a scheduler can run a pilot again after a node failure; the
+        job its dead predecessor left in running/ is given back (nothing of it
+        survived the node), instead of looking alive for ever under the new
+        heartbeat.
         """
         d = self.shared()
         (d / "running" / "ghost.w1.0").write_text("/nowhere\nrun.sh\n")
         self.start_worker(d)
-        self.assertTrue(wait_for(lambda: self.done(d, "ghost") is not None))
-        self.assertEqual(self.done(d, "ghost"), "255")
+        self.assertTrue(wait_for(lambda: (d / "given_back" / "ghost").exists()))
+        self.assertEqual((d / "given_back" / "ghost").read_text().strip(), "lost")
+        self.assertIsNone(self.done(d, "ghost"))
         self.assertFalse((d / "running" / "ghost.w1.0").exists())
 
     def test_unreadable_heartbeat_file_does_not_stop_the_worker(self):
