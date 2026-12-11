@@ -699,7 +699,8 @@ class Pilot(Machine):
                 return JobStatus.terminated
             return JobStatus.running
         if state == "given_back":
-            self.given_back[job_id] = words[1] if len(words) > 1 else "released"
+            # the whole line: a worker writes "pilot stopped: <why>"
+            self.given_back[job_id] = " ".join(words[1:]) or "released"
             return JobStatus.terminated
         if state == "done":
             if words[1:2] == ["0"] and self.check_finish_tag(job):

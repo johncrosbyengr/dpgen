@@ -83,6 +83,10 @@ from dpgen.dispatcher.pilot import Pilot, check_pilot_block  # noqa: F401
 # after this many seconds, then every WAIT_LOG_EVERY seconds
 WAIT_LOG_FIRST = 60
 WAIT_LOG_EVERY = 600
+# after a failed connection for taking a dropped batch's pilot jobs back, the
+# same entry is not tried again for this long (one unreachable entry drops
+# all its batches at once, and each try waits through the connect retries)
+TAKE_BACK_RETRY_AFTER = 300
 
 # Environment variable naming the batch inside its job scripts.  It carries
 # no meaning for the tasks; it makes every batch of the stage a distinct
@@ -381,6 +385,8 @@ class _PoolDispatcher:
         # entries says so, instead of waiting in silence)
         self._waiting_since = None
         self._waiting_logged = None
+        # entry name -> when a connection to take pilot jobs back failed
+        self._take_back_failed = {}
         self._queue = None  # run()'s task queue, set when the loop starts
         self.forward_common_files = list(forward_common_files or [])
         self.forward_files = list(forward_files or [])
@@ -1315,6 +1321,9 @@ class _PoolDispatcher:
         works.  Best effort: the entry is often exactly what went
         unreachable.
         """
+        failed_at = self._take_back_failed.get(entry.name)
+        if failed_at is not None and time.time() - failed_at < TAKE_BACK_RETRY_AFTER:
+            return False
         try:
             machine = self._load_machine(entry)
             if not getattr(machine.context, "remote_root", None):
@@ -1326,7 +1335,9 @@ class _PoolDispatcher:
                 f"{self.stage}: entry '{entry.name}': no connection to take "
                 f"its pilot jobs back ({self._error_text(e)})"
             )
+            self._take_back_failed[entry.name] = time.time()
             return False
+        self._take_back_failed.pop(entry.name, None)
         took_all = True
         try:
             for job_id in job_ids:

@@ -93,6 +93,19 @@ class TestPilotStateMachine(PilotTestBase):
         self.assertEqual(machine.check_status(job).name, "terminated")
         self.assertEqual(machine.given_back, {job.job_id: "released"})
 
+    def test_the_whole_give_back_reason_is_kept(self):
+        """A stopped pilot's worker writes "pilot stopped: <why>"; only the
+        first word of it reached the log.
+        """
+        d = self.shared()
+        machine, sub = self.submitted(d, ["exit 0"])
+        job = sub.belonging_jobs[0]
+        (d / "inbox" / job.job_id).unlink()
+        (d / "given_back").mkdir()
+        (d / "given_back" / job.job_id).write_text("pilot stopped: terminated\n")
+        self.assertEqual(machine.check_status(job).name, "terminated")
+        self.assertEqual(machine.given_back, {job.job_id: "pilot stopped: terminated"})
+
     def test_a_job_that_stays_missing_is_given_back(self):
         """Review: "found nowhere" became terminated after three quick
         checks whatever the time between them.  Gone now needs both the
@@ -497,6 +510,46 @@ class TestPoolOnPilotsV3(ManagerTestBase):
         self.assertIn("pilot jobs", warnings)
         self.assertNotIn("cancel them if they are still queued", warnings)
         self.assertEqual(self.attempts(stage), dict.fromkeys(tasks, 1))
+
+    def test_an_unreachable_entry_is_not_retried_for_each_dropped_batch(self):
+        """An unreachable entry drops all its batches at once; each take
+        back would wait through the connect retries again.  After a failed
+        connection the entry is left alone for TAKE_BACK_RETRY_AFTER s.
+        """
+        stage, tasks = self.make_tasks(1)
+        entry = self.counted(self.entry("pk"), "pk")
+        d = self.shared("pk_shared")
+
+        class Slots:
+            dead_after = 5
+
+            def __contains__(self, other):
+                return other == "pk"
+
+            def shared_dir(self, other):
+                return str(d)
+
+        disp = _PoolDispatcher(
+            "fp",
+            self.pool([entry]),
+            str(stage),
+            forward_files=["in.txt"],
+            backward_files=["result.out"],
+            pilots=Slots(),
+        )
+        state = disp.entries[0]
+        with (
+            mock.patch.object(
+                disp, "_load_machine", side_effect=OSError("no route to host")
+            ) as load,
+            mock.patch.object(pool_module.dlog, "warning"),
+        ):
+            self.assertFalse(disp._take_pilot_jobs_back(state, ["j1"]))
+            self.assertFalse(disp._take_pilot_jobs_back(state, ["j2"]))
+            self.assertEqual(load.call_count, 1)
+            with mock.patch.object(pool_module, "TAKE_BACK_RETRY_AFTER", 0):
+                self.assertFalse(disp._take_pilot_jobs_back(state, ["j3"]))
+            self.assertEqual(load.call_count, 2)
 
     def test_a_batch_error_never_blames_a_given_back_job(self):
         """The entry's last error comes from a job that really failed: a
