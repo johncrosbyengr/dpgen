@@ -125,7 +125,10 @@ def main_parser() -> argparse.ArgumentParser:
         "because its pilots kept failing; status: list the pilots",
     )
     parser_pilots.add_argument(
-        "ENTRY", type=str, nargs="?", help="the fp pool entry (release, resume)"
+        "ENTRY",
+        type=str,
+        nargs="?",
+        help="the fp pool entry (release, resume; or one entry of status)",
     )
     parser_pilots.add_argument(
         "-d",
@@ -276,7 +279,15 @@ def pilots_command(args):
     if args.ACTION == "status":
         if record.get("stopped"):
             print("the run ended; its pilots were stopped")
-        for name, entry in sorted(entries.items()):
+        names = sorted(entries)
+        if args.ENTRY:
+            if args.ENTRY not in entries:
+                sys.exit(
+                    f"no pilot entry {args.ENTRY!r}; pilot entries: {', '.join(names)}"
+                )
+            names = [args.ENTRY]
+        for name in names:
+            entry = entries[name]
             if entry.get("released"):
                 state = "released"
             elif entry.get("halted"):
@@ -303,8 +314,9 @@ def pilots_command(args):
         )
     request_release(args.run_dir, args.ENTRY, args.ACTION == "release")
     print(
-        f"{args.ACTION} of entry {args.ENTRY!r} requested; dpgen acts on it "
-        "within one pilot_heartbeat"
+        f"{args.ACTION} of entry {args.ENTRY!r} requested; the manager of a "
+        "running `dpgen run` acts on it within one pilot_heartbeat; if dpgen "
+        "is not running, it applies when the run starts again"
     )
 
 
