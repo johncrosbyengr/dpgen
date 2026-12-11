@@ -309,6 +309,15 @@ done
 """
 
 
+def posix_sh(command: str) -> str:
+    """The command run by /bin/sh, whatever the account's login shell is.
+
+    A remote context runs a command through the account's login shell
+    (an SSH session does), and the commands here are POSIX sh.
+    """
+    return "sh -c " + shlex.quote(command)
+
+
 def run_id(run_dir) -> str:
     """A short id of a dpgen run: its folder, so a restart finds its pilots."""
     path = os.path.abspath(os.fspath(run_dir))
