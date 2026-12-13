@@ -953,6 +953,21 @@ class PilotManager:
                 return f"{entry.ready_slots} slots running"
             return f"no pilot running yet ({len(entry.pilots)} submitted)"
 
+    def drop(self, name, reason: str) -> None:
+        """The pool dropped this entry for the rest of its stage: stop its
+        pilots at once (cancel their scheduler jobs, stop their workers)
+        and submit none until :meth:`restore`.  Returns at once; the
+        manager's thread does the work in a round it starts right away.
+        """
+        # P11b fills this in; the pool calls it already
+
+    def restore(self, name) -> None:
+        """The pool starts a stage with this entry again: undo a drop, so
+        its pilots are submitted from the next round.  Nothing happens for
+        an entry that is not dropped.
+        """
+        # P11b fills this in; the pool calls it already
+
     def start(self) -> None:
         """Load the record, adopt or submit pilots, and start the thread."""
         global _ACTIVE
