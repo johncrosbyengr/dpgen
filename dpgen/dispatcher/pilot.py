@@ -728,11 +728,14 @@ class Pilot(Machine):
         # while, never a job in the inbox that a restart submits a second
         # time
         self.context.write_file(job.job_hash + "_job_id", job_id)
-        entry = f"{self.context.remote_root}\n{script_file_name}\n"
+        # printf with one quoted argument per line: the entry is written
+        # without a raw newline in the command, which a csh/tcsh login
+        # shell would reject inside its quotes ("Unmatched '").
         q = shlex.quote
         command = (
             f"mkdir -p {q(d + '/inbox')} && "
-            f"printf %s {q(entry)} > {q(d + '/inbox/.' + job_id + '.tmp')} && "
+            f"printf '%s\\n' {q(self.context.remote_root)} {q(script_file_name)} "
+            f"> {q(d + '/inbox/.' + job_id + '.tmp')} && "
             f"mv -f {q(d + '/inbox/.' + job_id + '.tmp')} {q(d + '/inbox/' + job_id)}"
         )
         # torque.py owns this error class; imported here to leave this
@@ -906,13 +909,17 @@ class Pilot(Machine):
         return self.context.check_file_exists(job.job_hash + "_job_tag_finished")
 
     def kill(self, job) -> None:
-        """Take the job out of the inbox, or ask its worker to stop it."""
+        """Take the job out of the inbox, or ask its worker to stop it.
+
+        A command that fails raises: the pool's take-back of a dropped
+        batch says "taken back" only when the markers were really written.
+        """
         job_id = str(job.job_id)
         if not job_id:
             return
         d = self._dir()
         q = shlex.quote
-        self.context.block_call(
+        ret, stdin, stdout, stderr = self.context.block_call(
             posix_sh(
                 f"mkdir -p {q(d + '/given_back')} {q(d + '/cancel')}; "
                 f"mv {q(d + '/inbox/' + job_id)} {q(d + '/given_back/' + job_id)} 2>/dev/null "
@@ -920,6 +927,11 @@ class Pilot(Machine):
                 f"touch {q(d + '/cancel/' + job_id)}"
             )
         )
+        if ret != 0:
+            raise RuntimeError(
+                f"could not take pilot job {job_id} back in {d}: "
+                f"{stderr.read().decode('utf-8')} return code {ret}"
+            )
 
 
 # ---------------------------------------------------------------- manager
