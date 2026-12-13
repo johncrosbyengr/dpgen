@@ -206,7 +206,9 @@ class TestStopVsHungRound(ManagerTestBase):
 
 
 class TestHaltedEntryDrains(ManagerTestBase):
-    """Item 4: a halted entry is drained, like a released one."""
+    """Item 4: a halted entry is drained once no worker of it is alive
+    any more (P11b: while one works, a halt must not drain it).
+    """
 
     def pilot_machine(self, name):
         stage = self.root / "stage"
@@ -248,32 +250,45 @@ class TestHaltedEntryDrains(ManagerTestBase):
         return machine
 
     def test_a_halted_entry_drains_and_its_inbox_job_is_given_back(self):
-        """A batch in flight when the entry halts: its job sits in the
+        """A batch in flight when the halt runs dry: its job sits in the
         inbox, never taken back, and the stage waits for it for ever.
+        P11b: the drain comes when no worker of the entry is alive any
+        more (while one works the halt does not drain - see
+        test_pilot_v4_manager.TestHaltedEntryKeepsPilots).
         """
-        manager = self.manager([self.entry("a")])
-        self.assertTrue(wait_for(lambda: manager.ready_slots("a") == 1))
-        manager.entries["a"].halted = True
-        self.assertTrue(wait_for(lambda: (self.d("a") / "control" / "drain").exists()))
-        machine = self.pilot_machine("a")
-        sub = machine.submit("exit 0")
-        job = sub.belonging_jobs[0]
-        self.assertEqual(machine.check_status(job).name, "terminated")
-        self.assertTrue((self.d("a") / "given_back" / job.job_id).exists())
-        self.assertEqual(machine.given_back[job.job_id], "released")
-        # the worker ends "drained": an expected end whatever the entry's
-        # state, so a halt is not counted against the entry again
-        exited = self.d("a") / "workers" / "p0001" / "exited"
-        self.assertTrue(wait_for(exited.exists, timeout=10))
-        self.assertEqual(exited.read_text().strip(), "drained")
-        time.sleep(3 * HEARTBEAT)
-        self.assertEqual(manager.entries["a"].next, 2)  # no new pilot
-        self.assertEqual(manager.entries["a"].quick_ends, 0)
-        self.assertEqual(manager.ready_slots("a"), 0)
-        # and a resume takes the drain back and restarts the pilot
-        request_release(self.run_dir, "a", False)
-        self.assertTrue(wait_for(lambda: manager.ready_slots("a") == 1))
-        self.assertFalse((self.d("a") / "control" / "drain").exists())
+        saved = pilot_module.QUICK_END
+        pilot_module.QUICK_END = 0  # a worker of a few seconds is long-lived
+        try:
+            manager = self.manager([self.entry("a")])
+            self.assertTrue(wait_for(lambda: manager.ready_slots("a") == 1))
+            manager.entries["a"].halted = True
+            time.sleep(2 * HEARTBEAT)
+            self.assertFalse((self.d("a") / "control" / "drain").exists())
+            self.assertEqual(manager.ready_slots("a"), 1)  # it keeps working
+            for pid in worker_pids(self.d("a")):
+                os.kill(pid, signal.SIGTERM)  # its walltime
+            self.assertTrue(
+                wait_for(lambda: (self.d("a") / "control" / "drain").exists())
+            )
+            machine = self.pilot_machine("a")
+            sub = machine.submit("exit 0")
+            job = sub.belonging_jobs[0]
+            self.assertEqual(machine.check_status(job).name, "terminated")
+            self.assertTrue((self.d("a") / "given_back" / job.job_id).exists())
+            self.assertEqual(machine.given_back[job.job_id], "released")
+            exited = self.d("a") / "workers" / "p0001" / "exited"
+            self.assertTrue(wait_for(exited.exists, timeout=10))
+            self.assertEqual(exited.read_text().strip(), "terminated")
+            time.sleep(3 * HEARTBEAT)
+            self.assertEqual(manager.entries["a"].next, 2)  # no new pilot
+            self.assertEqual(manager.entries["a"].quick_ends, 0)
+            self.assertEqual(manager.ready_slots("a"), 0)
+            # and a resume takes the drain back and restarts the pilot
+            request_release(self.run_dir, "a", False)
+            self.assertTrue(wait_for(lambda: manager.ready_slots("a") == 1))
+            self.assertFalse((self.d("a") / "control" / "drain").exists())
+        finally:
+            pilot_module.QUICK_END = saved
 
 
 class TestOnlyClearEnds(ManagerTestBase):
@@ -454,6 +469,9 @@ class TestAdoptedExtras(ManagerTestBase):
     """Item 9: extra pilots after a restart drain the queued ones first."""
 
     def test_extra_adopted_pilots_drain_the_queued_one_first(self):
+        """P11b item 9 refines this: the retired pilot that only waits
+        in the queue is cancelled at once, not drained.
+        """
         first = self.manager([self.entry("a", max_jobs=2)])
         self.assertTrue(wait_for(lambda: first.ready_slots("a") == 2))
         first.stop(final=False)
@@ -466,10 +484,19 @@ class TestAdoptedExtras(ManagerTestBase):
         )
         try:
             second = self.manager([self.entry("a", max_jobs=1)])
+            # of the two extras one is retired, and the queued one is
+            # the candidate: p0001
+            self.assertTrue(
+                wait_for(
+                    lambda: (
+                        "p0001" not in second.entries["a"].pilots
+                        and "p0002" in second.entries["a"].pilots
+                    ),
+                    timeout=10,
+                )
+            )
         finally:
             PilotManager._job_state = staticmethod(real)
-        self.assertIn("p0001", second.entries["a"].retiring)
-        self.assertNotIn("p0002", second.entries["a"].retiring)
         self.assertTrue(
             wait_for(lambda: self.alive_workers("a") == ["p0002"], timeout=20)
         )
