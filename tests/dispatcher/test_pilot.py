@@ -994,6 +994,12 @@ class TestPoolOnPilots(ManagerTestBase):
                     return 1
                 return 0 if any((d / "given_back").glob("*")) else 1
 
+            def drop(self, name, reason):
+                pass
+
+            def restore(self, name):
+                pass
+
         stub = StubManager()
         test = self
 
@@ -1145,6 +1151,12 @@ class TestPoolOnPilots(ManagerTestBase):
 
             def ready_slots(self, name):
                 return 1 if self.state["resumed"] else 0
+
+            def drop(self, name, reason):
+                pass
+
+            def restore(self, name):
+                pass
 
         stub = Released()
         test = self

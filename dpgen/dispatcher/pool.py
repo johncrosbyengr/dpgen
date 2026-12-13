@@ -88,6 +88,32 @@ WAIT_LOG_EVERY = 600
 # all its batches at once, and each try waits through the connect retries)
 TAKE_BACK_RETRY_AFTER = 300
 
+# A task's give-backs for reasons that are nobody's fault (a task that
+# outlives every pilot, a job that never lands in the inbox) would return it
+# to the queue for ever.  Every GIVE_BACKS_PER_ATTEMPTth of them counts as
+# one failed attempt, as a failed batch does (P11c).
+GIVE_BACKS_PER_ATTEMPT = 3
+
+# give-back reasons that are free, i.e. dpgen's or the user's own doing: a
+# released entry takes its waiting jobs back, and a pilot stopped through
+# dpgen's control file, by dpgen going silent or by its final cleanup
+# stopped nothing on its own.  Every other reason ("pilot stopped:
+# terminated", "lost", "missing", "killed", anything unknown) is a strike.
+_FREE_GIVE_BACK_REASONS = (
+    "released",
+    "pilot stopped: stopped",
+    "pilot stopped: shared folder gone",
+)
+_FREE_GIVE_BACK_PREFIX = "pilot stopped: dpgen silent"
+
+
+def _give_back_is_free(reason: str) -> bool:
+    """Whether a give-back reason is free (never counted against anybody)."""
+    return reason in _FREE_GIVE_BACK_REASONS or reason.startswith(
+        _FREE_GIVE_BACK_PREFIX
+    )
+
+
 # Environment variable naming the batch inside its job scripts.  It carries
 # no meaning for the tasks; it makes every batch of the stage a distinct
 # dpdispatcher submission, so a retried batch cannot be mistaken for the
@@ -362,6 +388,9 @@ class _PoolDispatcher:
         self._dropped = {}  # entry name -> last error, dropped this run
         self._avoided = {}  # task -> indices of entries that failed it
         self._tried = {}  # task -> entry names it ran on, in order
+        # P11c's view of the give-backs: strikes per task, in memory only
+        # and within one run, like the attempts themselves
+        self._give_back_strikes = {}
         # P4b's view of the pool, also within one run only: when each
         # paused entry retries, how long it pauses next, since when it
         # is unreachable, its last connection error, the recorded
@@ -485,6 +514,13 @@ class _PoolDispatcher:
         }
         self._stats = stats  # also used when a batch reopens on a reconnect
         self._record = self._load_record(tasks)
+
+        # a new stage gives every entry a new chance, pilot entries
+        # included: this undoes a drop of an earlier stage's run, as
+        # P4a rule 5 does for the entries without pilots
+        for entry in self.entries:
+            if entry.pilot is not None:
+                self.pilots.restore(entry.name)
 
         if not tasks:
             self._log_summary(stats)
@@ -861,18 +897,22 @@ class _PoolDispatcher:
             f"nothing running; {'; '.join(reasons) or 'no active entry takes them'}"
         )
 
-    def _given_back_tasks(self, entry, submission, unfinished) -> set:
-        """The unfinished tasks whose pilot jobs were taken back undone.
+    def _given_back_tasks(self, entry, submission, unfinished) -> dict:
+        """The unfinished tasks whose pilot jobs were taken back undone,
+        each with the reason its marker gives.
 
         Read from the cluster, not from memory: a reconnect builds a new
         machine object, dpdispatcher never asks a failed job's state again,
         and after a restart nothing remembers the give back but the
         markers themselves.  What this machine saw in memory is merged in
         as well (a machine that read the state directly may know a marker
-        this read missed, never the other way round).
+        this read missed, never the other way round).  A failed read is
+        raised to the caller: judging on a new machine's empty memory would
+        count the give-backs as failures, so the caller treats it as entry
+        trouble and finishes the batch after the reconnect.
         """
         if entry.pilot is None or not unfinished:
-            return set()
+            return {}
         job_of = {}
         for job in submission.belonging_jobs:
             for task_obj in job.job_task_list:
@@ -881,22 +921,15 @@ class _PoolDispatcher:
         ids = sorted(
             {job_of.get(os.path.normpath(task)) for task in unfinished} - {None, ""}
         )
+        # a machine without given_back_ids (some test stubs) keeps its
+        # in-memory notes as the only source
         read = getattr(entry.machine, "given_back_ids", None)
         if ids and read is not None:
-            try:
-                known.update(read(ids))
-            except Exception as e:
-                # the read failed on the way to judging the batch: falling
-                # back to the in-memory notes may count one give back as a
-                # failure, which is what this method would do without the
-                # read at all; losing the batch would be worse
-                dlog.warning(
-                    f"{self.stage}: entry '{entry.name}': could not read the "
-                    f"give-back markers ({self._error_text(e)}); judging from "
-                    "what this machine saw"
-                )
+            known.update(read(ids))
         return {
-            task for task in unfinished if job_of.get(os.path.normpath(task)) in known
+            task: known[job_of[os.path.normpath(task)]]
+            for task in unfinished
+            if job_of.get(os.path.normpath(task)) in known
         }
 
     def _capacity(self, entry) -> int:
@@ -1061,6 +1094,8 @@ class _PoolDispatcher:
                 "tasks": [str(task) for task in rec["tasks"]],
                 "hash": str(rec["hash"]),
                 "job_ids": [str(job_id) for job_id in rec.get("job_ids", [])],
+                # records from before P11c have no word on it: not pilot
+                "pilot": bool(rec.get("pilot", False)),
             }
             for rec in data.get("in_flight", [])
         ]
@@ -1272,11 +1307,14 @@ class _PoolDispatcher:
         (P3b rule 7).  A pilot entry is the exception its job ids allow:
         its "jobs" are entries of the shared folder, and taking them back
         there (inbox to given_back, cancel file) is a command the
-        dispatcher has and can run itself, best effort.
+        dispatcher has and can run itself, best effort.  It runs on a
+        connection of its own, so a batch whose entry has no live machine
+        (the give-up after a failed reconnect) takes its jobs back too
+        instead of leaving them for a returning pilot to run twice.
         """
         label = f"b{rec['batch']:04d}"
         entry = self._entry_by_name(rec["entry"])
-        if entry is not None and entry.pilot is not None and entry.machine is not None:
+        if entry is not None and entry.pilot is not None:
             taken = self._take_pilot_jobs_back(entry, rec["job_ids"])
             what = "its pilot jobs were taken back (stopped, and marked given back in the shared folder)"
             if not taken:
@@ -1288,6 +1326,15 @@ class _PoolDispatcher:
                 "ids, not scheduler ids to cancel. Its "
                 f"{len(rec['tasks'])} tasks are handed out again, counted as one "
                 "failed attempt."
+            )
+        elif rec.get("pilot"):
+            job_ids = ", ".join(rec["job_ids"]) or "none recorded"
+            dlog.warning(
+                f"{self.stage}: batch {label} on entry '{rec['entry']}' is dropped: "
+                f"{reason}. Its job IDs ({job_ids}) are pilot job names in that "
+                "entry's shared folder, not scheduler jobs; the pilot manager "
+                f"reports that entry's pilots. Its {len(rec['tasks'])} tasks are "
+                "handed out again, counted as one failed attempt."
             )
         else:
             job_ids = ", ".join(rec["job_ids"]) or "none recorded"
@@ -1470,6 +1517,9 @@ class _PoolDispatcher:
                 "tasks": list(batch.tasks),
                 "hash": batch.submission.submission_hash,
                 "job_ids": [],
+                # its "jobs" are pilot job names, not scheduler ids: a
+                # restart that finds this entry gone warns accordingly
+                "pilot": entry.pilot is not None,
             }
         )
         self._write_record()
@@ -1651,6 +1701,28 @@ class _PoolDispatcher:
                 # run again, and the stage's post step counts it against
                 # ratio_failed
                 rejected.append(task)
+        # Which jobs a pilot entry took back undone, the Pilot batch type
+        # reads from the markers of the jobs themselves, whatever the
+        # entry's state is now.  This happens before anything is recorded:
+        # the read goes to the cluster, and a failed read must not leave a
+        # half-judged batch behind (the fallback to a new machine's empty
+        # memory would count the give-backs as failures).
+        try:
+            given_back = self._given_back_tasks(entry, submission, unfinished)
+        except Exception as e:
+            self._entry_trouble(entry, batch, e)
+            return False
+        # a give-back that is nobody's fault returns the task to the queue
+        # with no attempt, no avoidance, no failure streak - until it
+        # happens GIVE_BACKS_PER_ATTEMPT times, when the task is treated
+        # exactly like a counted unfinished task of this batch (P11c)
+        struck = []
+        for task, reason in sorted(given_back.items()):
+            if _give_back_is_free(reason):
+                continue
+            self._give_back_strikes[task] = self._give_back_strikes.get(task, 0) + 1
+            if self._give_back_strikes[task] % GIVE_BACKS_PER_ATTEMPT == 0:
+                struck.append((task, reason))
         stats[entry.name]["tasks"] += len(finished)
         stats[entry.name]["rejected"] += len(rejected)
         if rejected:
@@ -1666,13 +1738,8 @@ class _PoolDispatcher:
         self._record["finished"].update(finished)
         self._record["rejected"].update(rejected)
         self._record["in_flight"].remove(self._inflight_rec(batch))
-        # jobs a pilot entry took back undone - released by hand before they
-        # started, or lost with a worker that died - are neither the tasks'
-        # nor the entry's fault: no attempt, no avoidance, no failure streak.
-        # Which jobs those are, the Pilot batch type read from the markers
-        # of the jobs themselves, whatever the entry's state is now
-        given_back = self._given_back_tasks(entry, submission, unfinished)
         counted = [task for task in unfinished if task not in given_back]
+        counted += [task for task, _ in struck]
         gave_up = []
         for task in counted:
             attempts[task] += 1  # same dict as self._record["attempts"]
@@ -1703,11 +1770,7 @@ class _PoolDispatcher:
             )
             return True
         if given_back:
-            dlog.info(
-                f"{self.stage}: entry '{entry.name}' batch {batch.label} gives "
-                f"{len(given_back)} tasks back to the queue (released or lost "
-                "with their pilot; not counted)"
-            )
+            self._log_given_back(entry, batch, given_back, struck)
         if not counted:
             queue.extendleft(reversed(unfinished))
             return True
@@ -1716,8 +1779,19 @@ class _PoolDispatcher:
         for task in counted:
             self._avoided.setdefault(task, set()).add(entry.index)
         # the entry's failure streak and its last error; a streak of
-        # disable_after failed batches drops it for the rest of the run
-        self._judge_entry(entry, self._batch_error(submission, counted))
+        # disable_after failed batches drops it for the rest of the run.
+        # A given-back job must never become the "last error" through
+        # _batch_error, so the struck tasks bring their own text.
+        normal = [task for task in unfinished if task not in given_back]
+        error = self._batch_error(submission, normal) if normal else ""
+        if struck:
+            strike_text = "; ".join(
+                f"{task} given back {self._give_back_strikes[task]} times "
+                f"(last: {reason})"
+                for task, reason in struck
+            )
+            error = f"{error}; {strike_text}" if error else strike_text
+        self._judge_entry(entry, error)
         dlog.info(
             f"{self.stage}: entry '{entry.name}' batch {batch.label} failed "
             f"in {duration:.1f}s: {len(finished)}/{len(batch.tasks)} tasks finished, "
@@ -1731,6 +1805,32 @@ class _PoolDispatcher:
         # grabs fresh work again
         queue.extendleft(reversed(unfinished))
         return True
+
+    def _log_given_back(self, entry, batch, given_back, struck) -> None:
+        """What a batch says about the tasks its pilot gave back: the ones
+        that go back for nothing name their reasons, the ones whose strikes
+        reached GIVE_BACKS_PER_ATTEMPT warn by name.
+        """
+        struck_tasks = {task for task, _ in struck}
+        counts = {}
+        for task, reason in given_back.items():
+            if task not in struck_tasks:
+                counts[reason] = counts.get(reason, 0) + 1
+        if counts:
+            reasons = ", ".join(
+                f"{reason} x{count}" for reason, count in sorted(counts.items())
+            )
+            dlog.info(
+                f"{self.stage}: entry '{entry.name}' batch {batch.label} gives "
+                f"{sum(counts.values())} tasks back to the queue "
+                f"({reasons}; not counted)"
+            )
+        for task, reason in struck:
+            dlog.warning(
+                f"{self.stage}: entry '{entry.name}' batch {batch.label}: "
+                f"{task} given back {self._give_back_strikes[task]} times "
+                f"(last: {reason}); counted as one attempt"
+            )
 
     # ------------------------------------------------- entry health (P4a)
 
@@ -1821,7 +1921,8 @@ class _PoolDispatcher:
         or a recorded batch that waited for it, is lost the way P3b
         loses one - the warning names the remote folder and the job IDs
         to cancel, one attempt is counted and the tasks go to the other
-        entries.
+        entries.  A pilot entry is also dropped on the pilot manager, so
+        its pilots stop at once instead of holding their nodes.
         """
         name = entry.name
         self._active[name] = False
@@ -1842,6 +1943,11 @@ class _PoolDispatcher:
             self._lose_batch(rec, reason)
             self._queue.extendleft(reversed(rec["tasks"]))
         self._reopen_pending[name] = []
+        if entry.pilot is not None:
+            # its batches are lost; its pilots would sit on their nodes for
+            # the rest of the run (and run what its inbox still holds), so
+            # the manager is told to drop the entry now
+            self.pilots.drop(name, self._dropped[name])
         left = self._pending_clean.pop(name, None)
         if left is not None:
             dlog.warning(
@@ -1876,6 +1982,10 @@ class _PoolDispatcher:
                     "behind, remove it by hand"
                 )
             dlog.warning(f"{self.stage}: entry '{entry.name}' is {phrase}{extra}")
+            if entry.pilot is not None:
+                # the entry gets no more batches; its pilots would keep
+                # their nodes for nothing: the manager drops the entry too
+                self.pilots.drop(entry.name, phrase)
 
     def _batch_error(self, submission, unfinished) -> str:
         """One sentence on why a batch failed, from what is on disk.

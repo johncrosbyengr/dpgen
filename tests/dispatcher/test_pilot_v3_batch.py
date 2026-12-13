@@ -330,6 +330,12 @@ class TestPoolOnPilotsV3(ManagerTestBase):
                     return 1
                 return 0 if any((d / "given_back").glob("*")) else 1
 
+            def drop(self, other, reason):
+                pass
+
+            def restore(self, other):
+                pass
+
         stub = StubManager()
 
         def resume_later():
@@ -426,6 +432,12 @@ class TestPoolOnPilotsV3(ManagerTestBase):
             def ready_slots(self, other):
                 return 1
 
+            def drop(self, name, reason):
+                pass
+
+            def restore(self, name):
+                pass
+
         self.start_worker(d)  # the task must run exactly once, whenever it lands
         real_load = pool_module.Machine.load_from_dict
         told = {"failed_once": False}
@@ -458,7 +470,10 @@ class TestPoolOnPilotsV3(ManagerTestBase):
     def test_a_dropped_pilot_batch_takes_its_jobs_back(self):
         """A pilot entry's lost batch must not leave its jobs queued in the
         inbox: the job ids it recorded are taken back there and then, and
-        the warning says so (they are no scheduler ids to cancel).
+        the warning says so (they are no scheduler ids to cancel).  Driven
+        through _give_up_entry, as the run drives it, with the machine None
+        as after a failed reconnect: the take back builds its own
+        connection (review3 B2; it used to be skipped without a machine).
         """
         stage, tasks = self.make_tasks(1)
         entry = self.counted(self.entry("pk"), "pk")
@@ -466,6 +481,9 @@ class TestPoolOnPilotsV3(ManagerTestBase):
 
         class Slots:
             dead_after = 5
+
+            def __init__(self):
+                self.dropped = []
 
             def __contains__(self, other):
                 return other == "pk"
@@ -479,17 +497,24 @@ class TestPoolOnPilotsV3(ManagerTestBase):
             def ready_slots(self, other):
                 return 1
 
+            def drop(self, name, reason):
+                self.dropped.append((name, reason))
+
+            def restore(self, name):
+                pass
+
+        stub = Slots()
         disp = _PoolDispatcher(
             "fp",
             self.pool([entry]),
             str(stage),
             forward_files=["in.txt"],
             backward_files=["result.out"],
-            pilots=Slots(),
+            pilots=stub,
         )
         disp._record = disp._load_record(tasks)
-        state = disp.entries[0]
-        state.machine = disp._load_machine(state)
+        disp._queue = deque()
+        state = disp.entries[0]  # machine None, as after a failed reconnect
         job_id = "c0ffee00cafe0000feedfeed"
         (d / "inbox" / job_id).write_text(f"{stage / tasks[0]}\nrun.sh\n")
         rec = {
@@ -498,10 +523,13 @@ class TestPoolOnPilotsV3(ManagerTestBase):
             "tasks": list(tasks),
             "hash": "deadbeef" * 4,
             "job_ids": [job_id],
+            "pilot": True,
         }
         disp._record["in_flight"].append(rec)
+        # where a restart with this entry in trouble from the start leaves it
+        disp._reopen_pending["pk"].append(rec)
         with mock.patch.object(pool_module.dlog, "warning") as warn:
-            disp._lose_batch(rec, "the entry's configuration has changed")
+            disp._give_up_entry(state, [], set(), 10.0)
         self.assertFalse((d / "inbox" / job_id).exists())
         self.assertEqual((d / "given_back" / job_id).read_text().strip(), "killed")
         self.assertTrue((d / "cancel" / job_id).exists())
@@ -510,18 +538,25 @@ class TestPoolOnPilotsV3(ManagerTestBase):
         self.assertIn("pilot jobs", warnings)
         self.assertNotIn("cancel them if they are still queued", warnings)
         self.assertEqual(self.attempts(stage), dict.fromkeys(tasks, 1))
+        self.assertEqual([name for name, _ in stub.dropped], ["pk"])
 
     def test_an_unreachable_entry_is_not_retried_for_each_dropped_batch(self):
         """An unreachable entry drops all its batches at once; each take
         back would wait through the connect retries again.  After a failed
         connection the entry is left alone for TAKE_BACK_RETRY_AFTER s.
+        Driven through _give_up_entry, as the run drives it (review3 B9):
+        the connection is tried once for all the batches, not once per
+        batch - the entry is unreachable, its machine is None.
         """
-        stage, tasks = self.make_tasks(1)
+        stage, tasks = self.make_tasks(2)
         entry = self.counted(self.entry("pk"), "pk")
         d = self.shared("pk_shared")
 
         class Slots:
             dead_after = 5
+
+            def __init__(self):
+                self.dropped = []
 
             def __contains__(self, other):
                 return other == "pk"
@@ -529,14 +564,36 @@ class TestPoolOnPilotsV3(ManagerTestBase):
             def shared_dir(self, other):
                 return str(d)
 
+            def drop(self, name, reason):
+                self.dropped.append((name, reason))
+
+            def restore(self, name):
+                pass
+
+        stub = Slots()
         disp = _PoolDispatcher(
             "fp",
             self.pool([entry]),
             str(stage),
             forward_files=["in.txt"],
             backward_files=["result.out"],
-            pilots=Slots(),
+            pilots=stub,
         )
+        disp._record = disp._load_record(tasks)
+        disp._queue = deque()
+        for batch_id, task in enumerate(tasks):
+            rec = {
+                "batch": batch_id,
+                "entry": "pk",
+                "tasks": [task],
+                "hash": "aa" * 16,
+                "job_ids": [f"j{batch_id}.1"],
+                "pilot": True,
+            }
+            # a restart whose entry is in trouble from the start waits
+            # with its recorded batches in _reopen_pending
+            disp._record["in_flight"].append(rec)
+            disp._reopen_pending["pk"].append(rec)
         state = disp.entries[0]
         with (
             mock.patch.object(
@@ -544,12 +601,11 @@ class TestPoolOnPilotsV3(ManagerTestBase):
             ) as load,
             mock.patch.object(pool_module.dlog, "warning"),
         ):
-            self.assertFalse(disp._take_pilot_jobs_back(state, ["j1"]))
-            self.assertFalse(disp._take_pilot_jobs_back(state, ["j2"]))
-            self.assertEqual(load.call_count, 1)
-            with mock.patch.object(pool_module, "TAKE_BACK_RETRY_AFTER", 0):
-                self.assertFalse(disp._take_pilot_jobs_back(state, ["j3"]))
-            self.assertEqual(load.call_count, 2)
+            disp._give_up_entry(state, [], set(), 999.0)
+        self.assertEqual(load.call_count, 1)  # not once per batch
+        self.assertEqual(disp._record["in_flight"], [])
+        self.assertEqual(self.attempts(stage), dict.fromkeys(tasks, 1))
+        self.assertEqual([name for name, _ in stub.dropped], ["pk"])
 
     def test_a_batch_error_never_blames_a_given_back_job(self):
         """The entry's last error comes from a job that really failed: a
