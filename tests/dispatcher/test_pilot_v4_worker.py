@@ -12,6 +12,7 @@ shared folder was removed under it.
 
 import re
 import shutil
+import signal
 import subprocess
 import time
 
@@ -255,3 +256,29 @@ class TestFolderGoneWritesNothing(WorkerLogBase):
         child = int((folder / "child.pid").read_text())
         self.assertTrue(wait_for(lambda: not _alive(child), timeout=10))
         self.assertNotIn("No such file or directory", log.read_text())
+
+    def test_a_stop_signal_after_the_folder_went_away_does_not_bring_it_back(self):
+        """The pool drops an entry: dpgen cancels its pilots, then removes
+        the shared folder at once.  The scheduler's SIGTERM can reach the
+        worker after that removal, and the give-back of its running job
+        (`mkdir -p` of given_back/) re-created the folder with that one
+        marker in it, left on the cluster for good.
+        """
+        d = self.shared(kill_grace=1)
+        folder = self.job(d, "long", "sleep 300 & echo $! > child.pid; wait")
+        log = self.root / "worker.log"
+        proc = self.start_worker_logged(d, log)
+        self.assertTrue(wait_for(lambda: (folder / "child.pid").exists()))
+
+        def take_away():
+            shutil.rmtree(d, ignore_errors=True)
+            return not d.exists()
+
+        # the signal right after the removal: the worker's trap runs as its
+        # current short sleep ends, before its next round looks at the folder
+        self.assertTrue(wait_for(take_away, timeout=5, step=0.001))
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=15)
+        self.assertFalse(d.exists(), "the worker re-created the shared folder")
+        child = int((folder / "child.pid").read_text())
+        self.assertTrue(wait_for(lambda: not _alive(child), timeout=10))

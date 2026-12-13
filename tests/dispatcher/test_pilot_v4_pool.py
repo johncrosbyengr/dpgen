@@ -20,6 +20,7 @@ import os
 import signal
 import threading
 import time
+import unittest
 from unittest import mock
 
 import dpdispatcher
@@ -27,10 +28,11 @@ from dpdispatcher import Machine, Resources, Submission, Task
 
 import dpgen  # noqa: F401 - registers the Pilot batch type
 from dpgen.dispatcher import pool as pool_module
-from dpgen.dispatcher.pilot import Pilot
+from dpgen.dispatcher.pilot import Pilot, posix_sh
 from dpgen.dispatcher.pool import _PoolDispatcher, run_stage_on_pool
 
-from .test_pilot import ManagerTestBase, wait_for
+from .test_pilot import HEARTBEAT, ManagerTestBase, wait_for
+from .test_pilot_v3_manager import worker_pids
 
 # the pool constant once P11c is in; before, the give-back rule under test
 GIVE_BACKS = getattr(pool_module, "GIVE_BACKS_PER_ATTEMPT", 3)
@@ -698,3 +700,59 @@ class TestUncertainInboxNeverLanded(PoolPilotTestBase):
         self.assertEqual(stats["nob"]["failures"], 0)
         self.assertEqual(self.attempts(stage), {})  # one give back is not three
         self.assertEqual(self.runs("nob"), dict.fromkeys(tasks, 1))
+
+
+class TestDropReachesTheManager(PoolPilotTestBase):
+    """The pool's drop, end to end with the real pilot manager (the tests
+    above record the call on a stub; the manager's own tests call drop by
+    hand): a pilot entry the pool drops for its failed batches loses its
+    pilots at once, its shared folder goes and stays gone, and nothing is
+    submitted for it again while the stage finishes on the other entry.
+    """
+
+    def test_a_dropped_pilot_entry_loses_its_pilots(self):
+        stage, tasks = self.make_tasks(4)
+        bad = self.entry("bad", max_jobs=2)
+        bad["command"] = "exit 1"  # every batch on it comes back failed
+        normal = self.counted(self.entry("norm"), "norm")
+        del normal["pilot"]
+        manager = self.manager([bad, normal])
+        self.assertTrue(wait_for(lambda: manager.ready_slots("bad") == 2))
+        d = self.d("bad")
+        self.assertEqual(len(worker_pids(d)), 2)
+
+        stats = self.dispatch(stage, tasks, [bad, normal], manager, disable_after=1)
+        self.assertEqual(self.runs("norm"), dict.fromkeys(tasks, 1))
+        self.assertEqual(stats["bad"]["failures"], 1)
+
+        entry = manager.entries["bad"]
+        self.assertTrue(
+            wait_for(lambda: entry.cleared, timeout=20),
+            "the manager never stopped the dropped entry's pilots",
+        )
+        self.assertEqual(entry.pilots, {})
+        self.assertTrue(
+            wait_for(lambda: not worker_pids(d), timeout=20),
+            "a worker of the dropped entry still runs",
+        )
+        self.assertFalse(d.exists(), "the dropped entry's shared folder is back")
+        self.assertEqual(manager.ready_slots("bad"), 0)
+        self.assertIn("dropped by the pool", manager.describe("bad"))
+        next_after = entry.next
+        time.sleep(10 * HEARTBEAT)
+        self.assertEqual(entry.next, next_after, "a pilot was submitted again")
+        self.assertFalse(d.exists())
+
+
+class TestNoNewlineReachesTheLoginShell(unittest.TestCase):
+    """Rule 8 of the packets, held by posix_sh itself: a command with a
+    newline would fail on every csh or tcsh account, so it is refused
+    before it is sent rather than found on such a cluster.
+    """
+
+    def test_posix_sh_refuses_a_newline(self):
+        with self.assertRaises(ValueError):
+            posix_sh("printf %s 'a\nb' > f")
+        self.assertEqual(
+            posix_sh("printf '%s\\n' a b"), "sh -c 'printf '\"'\"'%s\\n'\"'\"' a b'"
+        )

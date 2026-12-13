@@ -216,7 +216,10 @@ give_back() {  # job reason: take an undone job back, once; dpgen runs it
     # again.  Non-zero when the marker could not be written.
     [ -e "$D/done/$1" ] && return 0
     [ -e "$D/given_back/$1" ] && return 0
-    mkdir -p "$D/given_back" 2>/dev/null
+    # never mkdir -p: when dpgen has just removed the shared folder (the
+    # pool dropped the entry, or the run ended) and the scheduler's TERM
+    # comes after that, -p would create the folder again for this marker
+    [ -d "$D/given_back" ] || mkdir "$D/given_back" 2>/dev/null
     { echo "$2" > "$D/given_back/.$1.tmp" && mv -f "$D/given_back/.$1.tmp" "$D/given_back/$1"; } 2>/dev/null
 }
 
@@ -527,8 +530,13 @@ def posix_sh(command: str) -> str:
     """The command run by /bin/sh, whatever the account's login shell is.
 
     A remote context runs a command through the account's login shell
-    (an SSH session does), and the commands here are POSIX sh.
+    (an SSH session does), and the commands here are POSIX sh.  A newline
+    in the command is refused: csh and tcsh reject one inside quotes, so
+    on such an account the command would fail every time.  Several lines
+    of a file are written with printf and one argument per line.
     """
+    if "\n" in command:
+        raise ValueError(f"a remote command must not hold a newline: {command!r}")
     return "sh -c " + shlex.quote(command)
 
 
@@ -742,8 +750,11 @@ class Pilot(Machine):
         # module's import block as it is
         from dpgen.dispatcher.torque import SubmitUncertain
 
+        # built before the try: a command posix_sh refuses is a bug here,
+        # not a submission whose outcome is uncertain
+        wrapped = posix_sh(command)
         try:
-            ret, stdin, stdout, stderr = self.context.block_call(posix_sh(command))
+            ret, stdin, stdout, stderr = self.context.block_call(wrapped)
         except Exception as e:
             # the command may have reached the inbox before the link broke
             raise SubmitUncertain(
@@ -1185,6 +1196,9 @@ class PilotManager:
             entry.dropped = True
             entry.drop_reason = reason
             entry.cleared = False  # an earlier drop's end does not stand
+            # a restore must not find the slots of the pilots this drop
+            # stops: the pool would send a batch to a folder being removed
+            entry.ready_slots = 0
         self._wake.set()
 
     def restore(self, name) -> None:
