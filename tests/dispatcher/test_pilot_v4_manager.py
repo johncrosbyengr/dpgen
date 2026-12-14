@@ -771,6 +771,34 @@ class TestQuickEndCounting(ManagerTestBase):
             pilot_module.QUICK_END = saved
 
 
+class TestPilotEndMessages(ManagerTestBase):
+    """Found in the real test on a Torque cluster: a pilot whose job
+    ended before its worker started was logged as `ended (4)`, and the
+    end that halted the entry still promised `a new one replaces it`.
+    """
+
+    def test_an_early_end_names_the_state_and_promises_nothing(self):
+        previous = logging.root.manager.disable
+        logging.disable(logging.NOTSET)
+        try:
+            with self.assertLogs("dpgen", level="WARNING") as logs:
+                manager = self.manager([self.entry("a", prepend=["exit 1"])])
+                self.assertTrue(
+                    wait_for(lambda: manager.entries["a"].halted, timeout=30)
+                )
+        finally:
+            logging.disable(previous)
+        ends = [m for m in logs.output if " ended (" in m and "folder" in m]
+        self.assertGreaterEqual(len(ends), 3, logs.output)
+        for message in ends:
+            self.assertNotRegex(message, r"ended \(\d+\)")
+            self.assertNotIn("replaces it", message)
+        names = {s.name for s in JobStatus}
+        self.assertTrue(
+            any(f"ended ({n})" in m for m in ends for n in names), logs.output
+        )
+
+
 class TestHaltedEntryKeepsPilots(ManagerTestBase):
     """Item 2: a halt no longer drains healthy pilots; only an entry
     whose workers are all gone drains, like a release does.

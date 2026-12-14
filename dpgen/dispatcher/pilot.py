@@ -1892,6 +1892,8 @@ class PilotManager:
             return
         # the pilot's job ended
         reason = worker.reason if worker is not None and worker.exited else ""
+        # JobStatus is an IntEnum: an f-string shows its number, not its name
+        why = reason or state.name
         # "drained" is an end the manager asked for, whatever the entry's
         # state says now (it may have changed while the worker ended)
         expected = pilot.id in entry.retiring or reason == "drained"
@@ -1899,19 +1901,18 @@ class PilotManager:
         entry.retiring.discard(pilot.id)
         if expected:
             self._clean(pilot)
-            dlog.info(
-                f"pilots of entry '{entry.name}': pilot {pilot.id} ended ({reason or state})"
-            )
+            dlog.info(f"pilots of entry '{entry.name}': pilot {pilot.id} ended ({why})")
             return
-        # keep its folder (pilot.log) for a look; say where it is
+        # keep its folder (pilot.log) for a look; say where it is.  Whether
+        # a new pilot follows is not said here: the end may halt the entry
+        # (the warning of _quick_end), and a submission logs itself
         self._close(pilot.machine)
         dlog.warning(
-            f"pilots of entry '{entry.name}': pilot {pilot.id} ended "
-            f"({reason or state}); a new one replaces it; its folder, with "
-            f"pilot.log, is {self._remote_folder(pilot)}"
+            f"pilots of entry '{entry.name}': pilot {pilot.id} ended ({why}); "
+            f"its folder, with pilot.log, is {self._remote_folder(pilot)}"
         )
         if worker is None or worker.lived is None or worker.lived < QUICK_END:
-            self._quick_end(entry, f"pilot {pilot.id} ended ({reason or state})")
+            self._quick_end(entry, f"pilot {pilot.id} ended ({why})")
         elif int(pilot.id[1:]) >= entry.quick_mark:
             entry.quick_ends = 0
 
