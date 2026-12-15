@@ -2,6 +2,35 @@
 
 ______________________________________________________________________
 
+# About this fork: fp on a pool of machines, with pilot jobs
+
+This repository is a fork of [DP-GEN](https://github.com/deepmodeling/dpgen), based on upstream `master` as of September 2026 (commit `0b9acec`). It changes one thing: how `dpgen run` sends out the **fp** (labelling) step. Training, exploration, `param.json` and every other command are upstream DP-GEN, and a `machine.json` with one machine per stage works exactly as before.
+
+What it adds:
+
+- **Machine pools for fp.** In `machine.json`, the `fp` stage may be a list of two or more machines (CPU clusters and GPU servers mixed). The fp tasks are cut into batches and each batch goes to whichever machine is free. Tasks can be routed by system index or atom count (`accept`). A machine whose batches keep failing is dropped while the others carry on. Progress is recorded, so a restarted run does not redo finished tasks or lose running ones.
+- **Pilot jobs.** A pool entry with a `pilot` block gets long-lived jobs that hold their nodes for the whole run and take fp tasks as they arrive, so batches do not wait in the queue again at every iteration. A pilot can split its node into slots, for example one GPU per slot. Pilots free their nodes by themselves if `dpgen run` dies.
+- **The `TorqueTolerant` batch type.** It behaves like dpdispatcher's `Torque`, with four differences. It retries `qstat` and `qsub` when the scheduler is busy, without ever submitting a job twice. It treats the `W`, `T` and `S` job states as waiting. It always asks for a walltime, so a queue's one-hour default walltime cannot kill long jobs.
+- **`dpgen pilots status|release|resume`** shows the pilots of a running `dpgen run`, gives their nodes back, or takes them again.
+
+Install it, for example in a fresh conda environment with Python 3.10 or later:
+
+```bash
+pip install "git+https://github.com/johncrosbyengr/dpgen.git@lab"
+```
+
+dpdispatcher is pinned to 1.1.x. `dpgen pilots -h` working tells you the fork is installed rather than upstream DP-GEN.
+
+Documentation for the fork:
+
+- [skills/dpgen-fp-pool/SKILL.md](skills/dpgen-fp-pool/SKILL.md): setting up and running a pooled fp step, step by step (written for people and AI agents alike).
+- [Machine settings](skills/dpgen-fp-pool/references/machine-settings.md): every pool, dispatch and pilot setting, with an example `machine.json`.
+- [Running, restarting and failures](skills/dpgen-fp-pool/references/operations.md): what happens at start, stop and restart, how failures are handled, what the log messages mean, and the known limitations.
+
+The rest of this README is upstream's.
+
+______________________________________________________________________
+
 # DP-GEN: A concurrent learning platform for the generation of reliable deep learning based potential energy models
 
 [![GitHub release](https://img.shields.io/github/release/deepmodeling/dpgen.svg?maxAge=86400)](https://github.com/deepmodeling/dpgen/releases/)
