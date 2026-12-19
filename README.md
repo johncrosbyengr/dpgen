@@ -4,7 +4,7 @@ ______________________________________________________________________
 
 # About this fork: fp on a pool of machines, with pilot jobs
 
-This repository is a fork of [DP-GEN](https://github.com/deepmodeling/dpgen), based on upstream `master` as of September 2026 (commit `0b9acec`). It changes one thing: how `dpgen run` sends out the **fp** (labelling) step. Training, exploration, `param.json` and every other command are upstream DP-GEN, and a `machine.json` with one machine per stage works exactly as before.
+This repository is a fork of [DP-GEN](https://github.com/deepmodeling/dpgen), based on upstream `master` as of September 2026 (commit `0b9acec`). It changes only the **fp** (labelling) step of `dpgen run`: how its tasks are sent out, and, for VASP, the inputs each system's tasks get. Training, exploration and every other command are upstream DP-GEN. A `machine.json` with one machine per stage and a `param.json` with one `fp_incar` work exactly as before.
 
 What it adds:
 
@@ -12,6 +12,7 @@ What it adds:
 - **Pilot jobs.** A pool entry with a `pilot` block gets long-lived jobs that hold their nodes for the whole run and take fp tasks as they arrive, so batches do not wait in the queue again at every iteration. A pilot can split its node into slots, for example one GPU per slot. Pilots free their nodes by themselves if `dpgen run` dies.
 - **The `TorqueTolerant` batch type.** It behaves like dpdispatcher's `Torque`, with four differences. It retries `qstat` and `qsub` when the scheduler is busy, without ever submitting a job twice. It treats the `W`, `T` and `S` job states as waiting. It always asks for a walltime, so a queue's one-hour default walltime cannot kill long jobs.
 - **`dpgen pilots status|release|resume`** shows the pilots of a running `dpgen run`, gives their nodes back, or takes them again.
+- **Per-system VASP inputs.** When one run explores different kinds of structures, `param.json` can give each system its own INCAR (`fp_incar`) and its own k-point grid (`fp_kpoints`). It can also recentre slab frames along their vacuum axis before labelling (`fp_recenter`). Each fp task's command sees its system index and atom count (`DPGEN_SYS_IDX`, `DPGEN_NATOMS`), so a machine can choose settings such as `KPAR` per system.
 
 Install it, for example in a fresh conda environment with Python 3.10 or later:
 
@@ -25,6 +26,7 @@ Documentation for the fork:
 
 - [skills/dpgen-fp-pool/SKILL.md](skills/dpgen-fp-pool/SKILL.md): setting up and running a pooled fp step, step by step (written for people and AI agents alike).
 - [Machine settings](skills/dpgen-fp-pool/references/machine-settings.md): every pool, dispatch and pilot setting, with an example `machine.json`.
+- [Per-system VASP inputs](skills/dpgen-fp-pool/references/vasp-per-system.md): INCAR, k-point grid and recentring per system, with an example.
 - [Running, restarting and failures](skills/dpgen-fp-pool/references/operations.md): where to run `dpgen run` and how to keep it running; what happens at start, stop and restart; how failures are handled; what the log messages mean; and the known limitations.
 
 The rest of this README is upstream's.

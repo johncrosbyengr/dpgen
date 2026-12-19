@@ -54,13 +54,15 @@ Typical use: large cells to CPU nodes with plenty of memory, small cells to GPUs
 
 ## Per-machine INCAR settings
 
-`param.json` gives one INCAR for the stage, but GPU and CPU runs want different `NCORE`/`KPAR`. Set them in each entry's `command`, before VASP starts:
+GPU and CPU runs want different `NCORE`/`KPAR`, whatever INCAR `param.json` gives each system. Set them in each entry's `command`, before VASP starts:
 
 ```json
 "command": "sed -i '/^ *NCORE/d;/^ *KPAR/d' INCAR && printf 'NCORE = 8\\nKPAR = 2\\n' >> INCAR && mpiexec -np 64 vasp_std"
 ```
 
 A task that is retried on another entry gets that entry's settings, because the line is rewritten every time.
+
+Every fp task's command also sees `DPGEN_SYS_IDX` (its system index) and `DPGEN_NATOMS` (its atom count). A command can use them when a setting depends on both the machine and the system. INCAR tags and k-point grids that depend only on the system go in `param.json` instead. See [per-system VASP inputs](vasp-per-system.md).
 
 ## Stage options: `dispatch`
 

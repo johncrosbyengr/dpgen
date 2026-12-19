@@ -4,7 +4,7 @@ DP-GEN is a Python scientific computing package for generating deep learning-bas
 
 Always reference these instructions first and fallback to search or bash commands only when you encounter unexpected information that does not match the info here.
 
-**This repository is a fork.** It runs the fp (labelling) step of `dpgen run` on a pool of machines, with optional pilot jobs. To set up or run such a pool, read [skills/dpgen-fp-pool/SKILL.md](skills/dpgen-fp-pool/SKILL.md) first. Everything else in this file is upstream's and still applies.
+**This repository is a fork.** It runs the fp (labelling) step of `dpgen run` on a pool of machines, with optional pilot jobs, and lets each system of a VASP run have its own INCAR, k-point grid and slab recentring. To set up or run such a pool, or per-system VASP inputs, read [skills/dpgen-fp-pool/SKILL.md](skills/dpgen-fp-pool/SKILL.md) first. Everything else in this file is upstream's and still applies.
 
 ## Working Effectively
 

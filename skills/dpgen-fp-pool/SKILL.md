@@ -30,7 +30,7 @@ Use this skill when a `dpgen run` should label its fp tasks on several machines 
    - a `remote_root` whose **parent folder already exists** and which the compute nodes see (a shared file system).
 
    dpdispatcher's SSH client (paramiko) does not read `~/.ssh/config`, so give `key_filename` and, behind a jump host, `proxy_command` in `remote_profile`.
-1. **Write `machine.json`.** `fp` becomes a list of entries. Each entry is an ordinary stage (`command`, `machine`, `resources`) plus optional `name`, `max_jobs`, `accept` and `pilot`. Per-machine INCAR settings (NCORE, KPAR) go into each entry's `command`. See [machine settings](references/machine-settings.md) for every key and a full example.
+1. **Write `machine.json`.** `fp` becomes a list of entries. Each entry is an ordinary stage (`command`, `machine`, `resources`) plus optional `name`, `max_jobs`, `accept` and `pilot`. Per-machine INCAR settings (NCORE, KPAR) go into each entry's `command`. See [machine settings](references/machine-settings.md) for every key and a full example. If the systems need different INCAR tags or k-point grids, give them per system in `param.json`: see [per-system VASP inputs](references/vasp-per-system.md).
 1. **Check it without connecting anywhere.** This runs the same checks `dpgen run` runs at start, and reports the first bad key with its entry's name:
 
    ```bash
@@ -48,6 +48,7 @@ Use this skill when a `dpgen run` should label its fp tasks on several machines 
 
 - [Machine settings](references/machine-settings.md): pool entries, `accept` routing, `dispatch` options, `pilot` blocks, `TorqueTolerant`, an example `machine.json`.
 - [Operations](references/operations.md): start, stop, restart, failure handling, log messages, `dpgen pilots`, known limitations.
+- [Per-system VASP inputs](references/vasp-per-system.md): `fp_incar`, `fp_kpoints` and `fp_recenter` per system in `param.json`, and the `DPGEN_SYS_IDX`/`DPGEN_NATOMS` variables for machine commands.
 
 ## Guardrails
 
