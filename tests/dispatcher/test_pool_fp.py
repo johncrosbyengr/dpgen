@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import pickle
+import re
 import shutil
 import subprocess
 import sys
@@ -235,6 +236,29 @@ class FPOnPoolTest(unittest.TestCase):
         post_fp(0, JDATA_VASP)
         self.assertEqual(self.fp_frames(), len(tasks))
 
+    def test_every_task_command_sees_its_system_and_atom_count(self):
+        """Each task's command gets DPGEN_SYS_IDX (its system index) and
+        DPGEN_NATOMS (the atoms of its POSCAR), so a machine's command can
+        choose per-system settings; the variables stay with their task.
+        """
+        tasks = self.make_tasks(4, systems=(0, 3))
+        seen = self.root / "seen"
+        seen.mkdir()
+        record = (
+            f'echo "${{DPGEN_SYS_IDX:-unset}} ${{DPGEN_NATOMS:-unset}}"'
+            f' > "{seen}/$(basename "$PWD")"; '
+        )
+        entries = []
+        for name in ("aa", "bb"):
+            entry = self.entry(name)
+            entry["command"] = record + entry["command"]
+            entries.append(entry)
+        run_fp(0, JDATA_VASP, self.machine(entries))
+        for task in tasks:
+            sys_idx = int(task.split(".")[1])
+            self.assertEqual((seen / task).read_text().split(), [str(sys_idx), "4"])
+            self.assert_labeled(task)
+
     def test_jdata_cvasp_runs_on_the_whole_pool(self):
         """P7a-fix1: `"cvasp": true` in param.json with entries that say
         nothing about cvasp.  run_fp marks only the first entry's
@@ -439,7 +463,15 @@ class FPOnPoolTest(unittest.TestCase):
                 ' --qm_region "$QM_REGION"'
             )
 
-        self.assertEqual(set(recorded), {wrapped(c) for c in commands.values()})
+        # every task's command starts with its exported system index (and
+        # atom count, where the task has a structure dpdata reads)
+        exported = re.compile(r"^export DPGEN_SYS_IDX=0( DPGEN_NATOMS=\d+)?; ")
+        for command in recorded:
+            self.assertRegex(command, exported)
+        self.assertEqual(
+            {exported.sub("", command) for command in recorded},
+            {wrapped(c) for c in commands.values()},
+        )
         self.assertGreaterEqual(len(recorded), 2, "an entry ran no task")
         for entry in mdata["dispatch_pools"]["fp"]["entries"]:
             self.assertEqual(entry["command"], commands[entry["name"]])

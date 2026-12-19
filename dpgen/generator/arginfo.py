@@ -1100,8 +1100,31 @@ def model_devi_args() -> list[Variant]:
 def fp_style_vasp_args() -> list[Argument]:
     doc_fp_pp_path = "Directory of psuedo-potential file to be used for 02.fp exists."
     doc_fp_pp_files = "Psuedo-potential file to be used for 02.fp. Note that the order of elements should correspond to the order in type_map."
-    doc_fp_incar = "Input file for VASP. INCAR must specify KSPACING and KGAMMA."
+    doc_fp_incar = (
+        "Input file for VASP. INCAR must specify KSPACING and KGAMMA, unless "
+        "fp_kpoints gives the system a grid. Either one path for every system, "
+        "or one INCAR per system of sys_configs: a list of paths in "
+        "sys_configs order, or an object mapping each system index "
+        '("0", "1", ...) to a path. Every fp task gets its own system\'s INCAR.'
+    )
     doc_fp_aniso_kspacing = "Set anisotropic kspacing. Usually useful for 1-D or 2-D materials. Only support VASP. If it is setting the KSPACING key in INCAR will be ignored."
+    doc_fp_kpoints = (
+        "Explicit k-point grids. One grid [n1, n2, n3] for every system, or "
+        "one per system of sys_configs: a list in sys_configs order or an "
+        'object keyed by system index ("0", "1", ...), where null (or a system '
+        "the object does not name) keeps the k-spacing rule for that system. "
+        "A grid is Gamma-centred unless the system's INCAR sets "
+        "KGAMMA = .FALSE. (then Monkhorst-Pack). Only supports VASP."
+    )
+    doc_fp_recenter = (
+        'Recentre fp frames along one lattice vector, "a", "b" or "c", before '
+        "labelling: every atom is translated so that the widest gap between "
+        "atoms along that vector sits at the cell boundary, which puts a slab "
+        "in the middle of the cell (for example for a dipole correction centred "
+        "at 0.5). A rigid translation: energies and forces do not change. One "
+        "axis for every system, or one per system of sys_configs (list or "
+        "object keyed by system index; null: no recentring). Only supports VASP."
+    )
     doc_cvasp = (
         "If cvasp is true, DP-GEN will use Custodian to help control VASP calculation."
     )
@@ -1125,10 +1148,12 @@ def fp_style_vasp_args() -> list[Argument]:
     return [
         Argument("fp_pp_path", str, optional=False, doc=doc_fp_pp_path),
         Argument("fp_pp_files", list[str], optional=False, doc=doc_fp_pp_files),
-        Argument("fp_incar", str, optional=False, doc=doc_fp_incar),
+        Argument("fp_incar", [str, list, dict], optional=False, doc=doc_fp_incar),
         Argument(
             "fp_aniso_kspacing", list[float], optional=True, doc=doc_fp_aniso_kspacing
         ),
+        Argument("fp_kpoints", [list, dict], optional=True, doc=doc_fp_kpoints),
+        Argument("fp_recenter", [str, list, dict], optional=True, doc=doc_fp_recenter),
         Argument("cvasp", bool, optional=True, doc=doc_cvasp),
         Argument("fp_skip_bad_box", str, optional=True, doc=doc_fp_skip_bad_box),
     ]

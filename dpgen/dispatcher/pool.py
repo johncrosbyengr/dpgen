@@ -120,6 +120,12 @@ def _give_back_is_free(reason: str) -> bool:
 # remote directory of its own failed attempt.
 BATCH_ENV = "DPGEN_POOL_BATCH"
 
+# Environment variables every task's command gets: its system index (SSS of
+# task.SSS.FFFFFF) and atom count, where known, so a machine's command can
+# pick per-system settings (VASP's KPAR, say) on that machine.
+SYS_IDX_ENV = "DPGEN_SYS_IDX"
+NATOMS_ENV = "DPGEN_NATOMS"
+
 # The stage's restart record (P3b): which tasks are finished, which batch
 # is in flight where, and the failed attempts per task.
 RECORD_NAME = "dispatch_record.json"
@@ -1443,6 +1449,24 @@ class _PoolDispatcher:
 
     # ------------------------------------------------------------- one batch
 
+    def _task_command(self, entry, task) -> str:
+        """The entry's command for one task, with the task's system index
+        and atom count exported as DPGEN_SYS_IDX and DPGEN_NATOMS (where
+        known), so a machine's command can choose settings per system.
+        dpdispatcher runs each task's command in a subshell of its own, so
+        the variables stay with their task.  Deterministic: a rebuilt batch
+        gets the same commands.
+        """
+        sys_idx, natoms = self._task_props(task)
+        exports = []
+        if sys_idx is not None:
+            exports.append(f"{SYS_IDX_ENV}={int(sys_idx)}")
+        if natoms is not None:
+            exports.append(f"{NATOMS_ENV}={int(natoms)}")
+        if not exports:
+            return entry.command
+        return f"export {' '.join(exports)}; {entry.command}"
+
     def _build_submission(self, batch: _Batch) -> Submission:
         """The dpdispatcher submission of a batch; deterministic.
 
@@ -1459,7 +1483,7 @@ class _PoolDispatcher:
         resources_dict["envs"] = envs
         task_list = [
             Task(
-                command=entry.command,
+                command=self._task_command(entry, task),
                 task_work_path=task,
                 forward_files=self.forward_files,
                 backward_files=self.backward_files,

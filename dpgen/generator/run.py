@@ -34,7 +34,7 @@ from numpy.linalg import norm
 from packaging.version import Version
 
 from dpgen import ROOT_PATH, SHORT_CMD, dlog
-from dpgen.auto_test.lib.vasp import make_kspacing_kpoints
+from dpgen.auto_test.lib.vasp import make_kspacing_kpoints, make_vasp_kpoints
 from dpgen.dispatcher.Dispatcher import make_submission
 from dpgen.dispatcher.pilot import active_manager as active_pilot_manager
 from dpgen.dispatcher.pilot import start_pilots
@@ -4244,6 +4244,220 @@ def make_vasp_incar_ele_temp(jdata, filename, ele_temp, nbands_esti=None):
         incar.write_file("INCAR")
 
 
+# Per-system VASP fp settings.  fp_incar, fp_kpoints and fp_recenter each
+# hold either one value for every system, or one value per system of
+# sys_configs: a list in sys_configs order, or an object keyed by the system
+# index ("0", "1", ...), the forms the trust levels already accept.  A system
+# an object does not name gets null: the k-spacing rule for fp_kpoints, no
+# recentring for fp_recenter; fp_incar must give every system an INCAR.
+
+_RECENTER_AXES = {"a": 0, "b": 1, "c": 2}
+
+
+def _fp_task_sys_idx(task_path) -> int:
+    """The system index of an fp task folder: SSS in task.SSS.FFFFFF."""
+    return int(os.path.basename(os.path.normpath(task_path)).split(".")[1])
+
+
+def _is_one_path(value) -> bool:
+    return isinstance(value, str)
+
+
+def _is_one_axis(value) -> bool:
+    return isinstance(value, str)
+
+
+def _is_kpoint_grid(value) -> bool:
+    """Whether value is one k-point grid: a list of three integers >= 1."""
+    return (
+        isinstance(value, list)
+        and len(value) == 3
+        and all(
+            isinstance(n, int) and not isinstance(n, bool) and n >= 1 for n in value
+        )
+    )
+
+
+def _fp_per_system(value, sys_idx: int, is_one):
+    """The value of a per-system fp setting for one system.
+
+    ``is_one(value)`` says whether ``value`` is one setting for every
+    system.  Otherwise a list is indexed by ``sys_idx`` and an object is
+    keyed by ``str(sys_idx)``; a system an object does not name gets None.
+    """
+    if value is None or is_one(value):
+        return value
+    if isinstance(value, list):
+        return value[sys_idx]
+    return value.get(str(sys_idx))
+
+
+def _incar_kgamma(standard_incar, default):
+    """KGAMMA of an INCAR read through incar_upper, ``default`` if unset."""
+    if "KGAMMA" not in standard_incar:
+        return default
+    gamma = standard_incar["KGAMMA"]
+    if isinstance(gamma, bool):
+        return gamma
+    return str(gamma).strip().lstrip(".")[:1].upper() == "T"
+
+
+def _recenter_poscar(poscar: str, axis: int) -> None:
+    """Translate every atom of a POSCAR along one lattice vector so that
+    the widest gap between atoms along it is centred on the cell boundary:
+    a slab ends up in the middle of the cell, its vacuum at the edges.
+
+    A rigid translation (plus whole lattice vectors), so energies and
+    forces do not change.  Only the coordinates are rewritten; a POSCAR
+    that is a link is replaced by a file of its own.
+    """
+    with open(poscar) as fp:
+        lines = fp.read().split("\n")
+    scale = float(lines[1].split()[0])
+    if scale <= 0:
+        raise RuntimeError(
+            f"{poscar}: fp_recenter needs a positive scale factor, got {scale}"
+        )
+    cell = np.array([[float(x) for x in lines[ii].split()[:3]] for ii in (2, 3, 4)])
+    cell = cell * scale
+    count_line = 5
+    if not all(tok.isdigit() for tok in lines[5].split()):
+        count_line = 6  # VASP 5 format: the element names come first
+    natoms = sum(int(tok) for tok in lines[count_line].split())
+    mode_line = count_line + 1
+    if lines[mode_line].strip()[:1] in ("s", "S"):
+        mode_line += 1  # selective dynamics
+    cartesian = lines[mode_line].strip()[:1] in ("c", "C", "k", "K")
+    first = mode_line + 1
+    rows = [lines[first + ii].split() for ii in range(natoms)]
+    if not rows:
+        return
+    xyz = np.array([[float(x) for x in row[:3]] for row in rows])
+    frac = np.linalg.solve(cell.T, (xyz * scale).T).T if cartesian else xyz
+    along = np.sort(frac[:, axis] % 1.0)
+    gaps = np.diff(along)
+    wrap = along[0] + 1.0 - along[-1]
+    if len(gaps) == 0 or wrap >= gaps.max():
+        middle = (along[-1] + along[0] + 1.0) / 2.0
+    else:
+        widest = int(np.argmax(gaps))
+        middle = (along[widest] + along[widest + 1]) / 2.0
+    frac[:, axis] = (frac[:, axis] - middle) % 1.0
+    new = (frac @ cell) / scale if cartesian else frac
+    for ii, row in enumerate(rows):
+        lines[first + ii] = "  " + " ".join([f"{x:16.10f}" for x in new[ii]] + row[3:])
+    if os.path.islink(poscar):
+        os.remove(poscar)
+    with open(poscar, "w") as fp:
+        fp.write("\n".join(lines))
+
+
+def make_fp_vasp_recenter(iter_index, jdata):
+    """Recentre the POSCAR of every fp task whose system has an axis in
+    fp_recenter (see _recenter_poscar).
+    """
+    fp_recenter = jdata.get("fp_recenter")
+    if fp_recenter is None:
+        return
+    work_path = os.path.join(make_iter_name(iter_index), fp_name)
+    for ii in sorted(glob.glob(os.path.join(work_path, "task.*"))):
+        axis = _fp_per_system(fp_recenter, _fp_task_sys_idx(ii), _is_one_axis)
+        if axis is not None:
+            _recenter_poscar(os.path.join(ii, "POSCAR"), _RECENTER_AXES[axis])
+
+
+def check_fp_per_system(jdata) -> None:
+    """Stop `dpgen run` at its start when a VASP fp setting given per
+    system is malformed or leaves a system without what it needs, naming
+    the setting and the system.  Paths are read relative to the run folder.
+    """
+    from pymatgen.io.vasp import Incar
+
+    if jdata.get("fp_style") != "vasp":
+        return
+    nsys = len(jdata.get("sys_configs") or [])
+
+    def by_system(key, is_one, one):
+        value = jdata.get(key)
+        if value is None or is_one(value):
+            return dict.fromkeys(range(nsys), value)
+        if isinstance(value, list):
+            if len(value) != nsys:
+                raise ValueError(
+                    f"param.json '{key}' has {len(value)} entries for the "
+                    f"{nsys} systems of sys_configs; give one per system, "
+                    "in sys_configs order"
+                )
+            return dict(enumerate(value))
+        if isinstance(value, dict):
+            given = {}
+            for key_sys, item in value.items():
+                if not (
+                    isinstance(key_sys, str)
+                    and key_sys.isdigit()
+                    and int(key_sys) < nsys
+                ):
+                    raise ValueError(
+                        f"param.json '{key}': {key_sys!r} is not a system index "
+                        f"of sys_configs (0 to {nsys - 1})"
+                    )
+                given[int(key_sys)] = item
+            return {ii: given.get(ii) for ii in range(nsys)}
+        raise ValueError(
+            f"param.json '{key}' should be {one}, or one per system: a list "
+            f"in sys_configs order or an object keyed by system index; got {value!r}"
+        )
+
+    incars = by_system("fp_incar", _is_one_path, "the path of one INCAR")
+    grids = by_system("fp_kpoints", _is_kpoint_grid, "one grid [n1, n2, n3]")
+    axes = by_system("fp_recenter", _is_one_axis, 'one axis, "a", "b" or "c"')
+    parsed = {}
+    for ii in range(nsys):
+        path = incars[ii]
+        if not isinstance(path, str):
+            raise ValueError(
+                f"param.json 'fp_incar' gives system {ii} no INCAR path (got {path!r})"
+            )
+        if not os.path.isfile(path):
+            raise ValueError(
+                f"param.json 'fp_incar': the INCAR of system {ii}, {path}, "
+                "does not exist"
+            )
+        grid = grids[ii]
+        if grid is not None and not _is_kpoint_grid(grid):
+            raise ValueError(
+                f"param.json 'fp_kpoints': system {ii} has {grid!r}; give three "
+                "integers >= 1, or null for the k-spacing rule"
+            )
+        axis = axes[ii]
+        if axis is not None and axis not in _RECENTER_AXES:
+            raise ValueError(
+                f"param.json 'fp_recenter': system {ii} has {axis!r}; give "
+                '"a", "b", "c" or null'
+            )
+        if grid is not None:
+            continue
+        # no grid of its own: the k-spacing rule, which reads the INCAR
+        if path not in parsed:
+            with open(path) as fp:
+                text = fp.read()
+            try:
+                parsed[path] = incar_upper(Incar.from_string(text))
+            except AttributeError:
+                parsed[path] = incar_upper(Incar.from_str(text))
+        incar = parsed[path]
+        if jdata.get("fp_aniso_kspacing") is None and "KSPACING" not in incar:
+            raise ValueError(
+                f"system {ii} has no grid in param.json 'fp_kpoints', and its "
+                f"INCAR {path} sets no KSPACING (nor is fp_aniso_kspacing set)"
+            )
+        if "KGAMMA" not in incar:
+            raise ValueError(
+                f"system {ii} has no grid in param.json 'fp_kpoints', so its "
+                f"INCAR {path} must set KGAMMA"
+            )
+
+
 def make_fp_vasp_incar(iter_index, jdata, nbands_esti=None):
     iter_name = make_iter_name(iter_index)
     work_path = os.path.join(iter_name, fp_name)
@@ -4252,9 +4466,20 @@ def make_fp_vasp_incar(iter_index, jdata, nbands_esti=None):
     if len(fp_tasks) == 0:
         return
     cwd = os.getcwd()
+    fp_incar = jdata.get("fp_incar")
     for ii in fp_tasks:
+        task_jdata = jdata
+        if fp_incar is not None and not isinstance(fp_incar, str):
+            # one INCAR per system: this task's own
+            sys_idx = _fp_task_sys_idx(ii)
+            incar_path = _fp_per_system(fp_incar, sys_idx, _is_one_path)
+            if incar_path is None:
+                raise RuntimeError(
+                    f"param.json 'fp_incar' names no INCAR for system {sys_idx}"
+                )
+            task_jdata = {**jdata, "fp_incar": incar_path}
         os.chdir(ii)
-        make_vasp_incar(jdata, "INCAR")
+        make_vasp_incar(task_jdata, "INCAR")
         if os.path.exists("job.json"):
             with open("job.json") as fp:
                 job_data = json.load(fp)
@@ -4306,6 +4531,7 @@ def make_fp_vasp_kp(iter_index, jdata):
     iter_name = make_iter_name(iter_index)
     work_path = os.path.join(iter_name, fp_name)
     fp_aniso_kspacing = jdata.get("fp_aniso_kspacing")
+    fp_kpoints = jdata.get("fp_kpoints")
 
     fp_tasks = glob.glob(os.path.join(work_path, "task.*"))
     fp_tasks.sort()
@@ -4313,6 +4539,7 @@ def make_fp_vasp_kp(iter_index, jdata):
         return
     cwd = os.getcwd()
     for ii in fp_tasks:
+        grid = _fp_per_system(fp_kpoints, _fp_task_sys_idx(ii), _is_kpoint_grid)
         os.chdir(ii)
         # get kspacing and kgamma from incar
         assert os.path.exists("INCAR")
@@ -4322,6 +4549,17 @@ def make_fp_vasp_kp(iter_index, jdata):
             standard_incar = incar_upper(Incar.from_string(incar))
         except AttributeError:
             standard_incar = incar_upper(Incar.from_str(incar))
+        if grid is not None:
+            # the system's own grid, Gamma-centred unless its INCAR says
+            # KGAMMA = .FALSE.
+            ret = make_vasp_kpoints(grid, _incar_kgamma(standard_incar, True))
+            try:
+                kp = Kpoints.from_string(ret)
+            except AttributeError:
+                kp = Kpoints.from_str(ret)
+            kp.write_file("KPOINTS")
+            os.chdir(cwd)
+            continue
         if fp_aniso_kspacing is None:
             try:
                 kspacing = standard_incar["KSPACING"]
@@ -4558,15 +4796,28 @@ def _make_fp_vasp_configs(iter_index: int, jdata: dict):
 
 
 def make_fp_vasp(iter_index, jdata):
-    # abs path for fp_incar if it exists
+    # abs path for fp_incar if it exists (one path, or one per system)
     if "fp_incar" in jdata:
-        jdata["fp_incar"] = os.path.abspath(jdata["fp_incar"])
+        fp_incar = jdata["fp_incar"]
+        if isinstance(fp_incar, str):
+            jdata["fp_incar"] = os.path.abspath(fp_incar)
+        elif isinstance(fp_incar, list):
+            jdata["fp_incar"] = [
+                None if path is None else os.path.abspath(path) for path in fp_incar
+            ]
+        elif isinstance(fp_incar, dict):
+            jdata["fp_incar"] = {
+                key: None if path is None else os.path.abspath(path)
+                for key, path in fp_incar.items()
+            }
     # get nbands esti if it exists
     if "fp_nbands_esti_data" in jdata:
         nbe = NBandsEsti(jdata["fp_nbands_esti_data"])
     else:
         nbe = None
     # order is critical!
+    # 0, recentre the frames of the systems that ask for it (fp_recenter)
+    make_fp_vasp_recenter(iter_index, jdata)
     # 1, create potcar
     sys_link_fp_vasp_pp(iter_index, jdata)
     # 2, create incar
@@ -5702,6 +5953,8 @@ def run_iter(param_file, machine_file):
 
     jdata_arginfo = run_jdata_arginfo()
     jdata = normalize(jdata_arginfo, jdata)
+    # per-system fp settings: stop now rather than at the first fp stage
+    check_fp_per_system(jdata)
 
     update_mass_map(jdata)
 
