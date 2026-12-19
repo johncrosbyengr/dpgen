@@ -1,5 +1,38 @@
 # Running, restarting and failures
 
+## The machine that runs `dpgen run`
+
+`dpgen run` is one light process that drives every stage over SSH. Run it on a machine that:
+
+- stays on for the whole run, which can be days or weeks. Each reboot pauses the run until `dpgen run` is started again;
+- can open SSH connections to every machine in `machine.json` (`train`, `model_devi` and every fp entry), with the keys for them on that machine;
+- has disk space for the run folder: the initial data plus every iteration's training, exploration and labelling files;
+- has Python 3.10 or later with the fork installed. `pip install "git+https://github.com/johncrosbyengr/dpgen.git@lab"` needs `git`.
+
+A cluster login node often fits; check that cluster's rules for long-running processes. A compute node inside a long batch job also works, if compute nodes may open SSH connections to the other machines.
+
+### Keeping it running
+
+`dpgen run` exits with 0 when the run is finished, and with a non-zero code when it stops on an error or a signal. Started again in the same folder, it continues where it stopped. A small loop restarts it after a crash:
+
+```bash
+#!/bin/bash
+# keep_dpgen.sh, in the run folder: restart dpgen run after a crash, at most
+# 20 times; `touch STOP` ends the loop. Use the full path of the
+# environment's dpgen if the loop runs without the environment activated.
+cd "$(dirname "$0")" || exit 1
+for i in $(seq 20); do
+    [ -e STOP ] && break
+    dpgen run param.json machine.json >> dpgen_run.out 2>&1 && break  # 0: finished
+    sleep 300
+done
+```
+
+- **Start it** with `setsid nohup ./keep_dpgen.sh > /dev/null 2>&1 < /dev/null &`.
+- **Check `dpgen_run.out` after each restart.** An error that comes back every time, such as tasks that no entry accepts, needs a fix in the settings, not more restarts.
+- **To stop on purpose,** `touch STOP` first, then `kill -INT` the `dpgen` process.
+- **If the machine itself reboots,** start the loop again, or have the machine start it at boot (for example a `@reboot` cron entry, where allowed). The pilots keep their nodes for `pilot_head_timeout` in the meantime.
+
 ## Starting
 
 ```bash
@@ -90,4 +123,4 @@ Do not copy or move a run folder and restart the copy: the pilot record notices 
 - Pilots hold their nodes while dpgen trains and explores. Release them when the nodes are needed elsewhere.
 - After a hand-back, the task may wait for its own entry's replacement pilot while another entry is idle. That's a delay of minutes; the task is never lost.
 - dpdispatcher logs an `ERROR ... failed 1 times` line on every hand-back (see "Watching").
-- Tested on real clusters: Torque through `TorqueTolerant` on CPU nodes and on V100 GPU servers, both with plain batches and with pilots (whole node, and one GPU per slot); `Shell` on a machine without a queue; walltime cuts, `kill -9`, Ctrl-C and restarts, dropped and halted entries. Not yet tested on real clusters: Slurm, LSF and PBS Pro (dpdispatcher's classes are used unchanged), and pilots spanning more than one node. Try a short run first on those.
+- Tested on real clusters: Torque through `TorqueTolerant` on CPU nodes and on GPU servers, both with plain batches and with pilots (whole node, and one GPU per slot); `Shell` on a machine without a queue; walltime cuts, `kill -9`, Ctrl-C and restarts, dropped and halted entries. Not yet tested on real clusters: Slurm, LSF and PBS Pro (dpdispatcher's classes are used unchanged), and pilots spanning more than one node. Try a short run first on those.

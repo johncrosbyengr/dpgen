@@ -37,7 +37,7 @@ Use this skill when a `dpgen run` should label its fp tasks on several machines 
    python -c "import json; from dpgen.remote.decide_machine import convert_mdata, POOL_STAGES; convert_mdata(json.load(open('machine.json')), pool_stages=POOL_STAGES); print('machine.json OK')"
    ```
 
-1. **Start detached**, so it survives the terminal: `setsid nohup dpgen run param.json machine.json > dpgen_run.out 2>&1 < /dev/null &`.
+1. **Choose the machine that runs `dpgen run`, and start it detached.** It must stay up and reach every machine over SSH. See [operations](references/operations.md) for the requirements and for a small loop that restarts it after a crash. A plain detached start: `setsid nohup dpgen run param.json machine.json > dpgen_run.out 2>&1 < /dev/null &`.
 1. **Watch the first fp stage.**
    - Each entry's first batch should end with `batch ... succeeded`.
    - Pilot entries should log `pilot p0001 submitted as job ...`, and `dpgen pilots status` should list their pilots.

@@ -25,7 +25,7 @@ Documentation for the fork:
 
 - [skills/dpgen-fp-pool/SKILL.md](skills/dpgen-fp-pool/SKILL.md): setting up and running a pooled fp step, step by step (written for people and AI agents alike).
 - [Machine settings](skills/dpgen-fp-pool/references/machine-settings.md): every pool, dispatch and pilot setting, with an example `machine.json`.
-- [Running, restarting and failures](skills/dpgen-fp-pool/references/operations.md): what happens at start, stop and restart, how failures are handled, what the log messages mean, and the known limitations.
+- [Running, restarting and failures](skills/dpgen-fp-pool/references/operations.md): where to run `dpgen run` and how to keep it running; what happens at start, stop and restart; how failures are handled; what the log messages mean; and the known limitations.
 
 The rest of this README is upstream's.
 
