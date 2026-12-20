@@ -73,6 +73,7 @@ Log lines worth knowing:
 | `pilots of entry 'E': 3 pilots in a row failed at once (...); no more pilots are submitted for it until dpgen pilots resume` | Halted: its pilots die as soon as they start. Fix the entry's settings (read `pilot.log`), then run `dpgen pilots resume E`. Pilots of that entry that are still healthy keep working. |
 | `fp: entry 'E' is dropped after 2 failed batches; last error: ...` | `disable_after` reached. The entry gets no more work this run, and its pilots are stopped at once. |
 | `fp: entry 'E' hit ...; pausing, retrying in N s` | SSH or scheduler trouble. The entry pauses and reconnects, and its batches are kept. |
+| `fp: entry 'E' batch b0007: download failed (...); results just written may not be readable yet, trying again at the next check (1/3)` | The machine answered, but a result file could not be read yet. On a shared file system this happens for a short while after a compute node writes a file. The download is tried again at the next check. After 3 such tries it becomes the pause above. |
 | `fp: N tasks have waited ... with nothing running; ...` | Nothing can take the queued tasks, and the line says why (for example, every pilot of the accepting entries is still queued). |
 | `fp: entry 'E': 6 tasks run, 0 rejected, 2 batches, 0 failures` | End-of-stage summary per entry. |
 | `job ... terminated; fail_cout is 1; resubmitting job` and `ERROR : job ... failed 1 times.` | dpdispatcher's own lines after a pilot hands a task back. They are noise: the pool takes the batch back itself, and nothing is resubmitted. |
