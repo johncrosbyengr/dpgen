@@ -507,6 +507,64 @@ class PoolConnectionTest(unittest.TestCase):
         self.assertNotIn("is dropped", joined)
         self.assertNotIn("some results are missing", joined)
 
+    def unreadable_download(self, failures):
+        """A download_jobs fault: for its first `failures` calls, the
+        error of a remote tar that cannot open a result yet (an NFSv4
+        delegation still held by the compute node that wrote it).
+        """
+
+        def fault(submission, call_n):
+            if call_n <= failures:
+                raise RuntimeError(
+                    "Get error code 2 in calling tar czfh x.tar.gz "
+                    "task.000/result.out with job: x . message: tar: "
+                    "task.000/result.out: Cannot open: Resource temporarily "
+                    "unavailable\ntar: Exiting with failure status due to "
+                    "previous errors\n"
+                )
+
+        return fault
+
+    def test_download_unreadable_at_first_is_retried_quietly(self):
+        # the machine answered, so the entry is not in trouble: the
+        # download is tried again at the next checks, at INFO, with no
+        # pause and no reconnect, and nothing is rerun or counted
+        tasks = self.make_tasks(1)
+        entries = [self.entry("nfs", self.command("nfs", sleep=0.05))]
+        faults = {"nfs": {"download_jobs": self.unreadable_download(2)}}
+        stats, logs = self.captured_warnings(
+            self.dispatch, tasks, entries, faults=faults, level="INFO"
+        )
+        self.assert_all_finished(tasks)
+        self.assertEqual(stats["nfs"]["batches"], 1)
+        self.assertEqual(stats["nfs"]["tasks"], 1)
+        self.assertEqual(stats["nfs"]["failures"], 0)
+        self.assertEqual(self.run_count("nfs", "task.000"), 1)
+        self.assertEqual(self.read_record()["attempts"], {})
+        joined = "\n".join(logs.output)
+        self.assertEqual(joined.count("trying again at the next check"), 2)
+        self.assertIn("(2/3)", joined)
+        self.assertNotIn("WARNING", joined)
+        self.assertNotIn("pausing", joined)
+
+    def test_download_unreadable_past_the_retries_is_trouble(self):
+        # past DOWNLOAD_RETRIES quiet tries the failure is trouble as
+        # before: the entry pauses with its batch in flight, then finishes
+        tasks = self.make_tasks(1)
+        entries = [self.entry("nfs", self.command("nfs", sleep=0.05))]
+        retries = pool_module.DOWNLOAD_RETRIES
+        faults = {"nfs": {"download_jobs": self.unreadable_download(retries + 1)}}
+        stats, logs = self.captured_warnings(
+            self.dispatch, tasks, entries, faults=faults, level="INFO"
+        )
+        self.assert_all_finished(tasks)
+        self.assertEqual(stats["nfs"]["tasks"], 1)
+        self.assertEqual(self.run_count("nfs", "task.000"), 1)
+        self.assertEqual(self.read_record()["attempts"], {})
+        joined = "\n".join(logs.output)
+        self.assertEqual(joined.count("trying again at the next check"), retries)
+        self.assertEqual(joined.count("its batch stays in flight; pausing"), 1)
+
     def test_missing_results_are_judged_at_once(self):
         # P4b-fix2 rule 2: FileNotFoundError is the one exception dpdispatcher
         # never retries - a backward pattern matching nothing is its report

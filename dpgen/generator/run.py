@@ -1214,13 +1214,18 @@ def make_train_dp(iter_index, jdata, mdata):
     init_data_sys = []
     init_batch_size = []
     if "init_batch_size" in jdata:
-        init_batch_size_ = list(jdata["init_batch_size"])
+        init_batch_size_ = jdata["init_batch_size"]
+        if isinstance(init_batch_size_, str):
+            # one value, such as "auto", for every system of init_data_sys
+            init_batch_size_ = [init_batch_size_] * len(init_data_sys_)
+        else:
+            init_batch_size_ = list(init_batch_size_)
         if len(init_data_sys_) > len(init_batch_size_):
             warnings.warn(
                 "The batch sizes are not enough. Assume auto for those not spefified."
             )
-            init_batch_size.extend(
-                ["auto" for aa in range(len(init_data_sys_) - len(init_batch_size))]
+            init_batch_size_.extend(
+                ["auto"] * (len(init_data_sys_) - len(init_batch_size_))
             )
     else:
         init_batch_size_ = ["auto" for aa in range(len(jdata["init_data_sys"]))]

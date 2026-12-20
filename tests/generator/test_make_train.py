@@ -701,6 +701,34 @@ class TestMakeTrain(unittest.TestCase):
         # remove testing dirs
         shutil.rmtree("iter.000000")
 
+    def test_init_batch_size_one_value_or_short_list(self):
+        """A single init_batch_size is used for every system; a short list ends in auto."""
+        from dpgen.generator.run import detect_batch_size
+
+        with open(param_file_v1) as fp:
+            base = json.load(fp)
+        base.pop("use_ele_temp", None)
+        with open(machine_file_v1) as fp:
+            mdata = json.load(fp)
+        auto = detect_batch_size(
+            "auto", os.path.join(base["init_data_prefix"], "deepmd")
+        )
+        self.assertNotEqual(auto, 7)
+        for given, expected in (("auto", [auto, auto]), ([7], [7, auto])):
+            with self.subTest(init_batch_size=given):
+                jdata = {
+                    **base,
+                    "init_data_sys": ["deepmd", "deepmd"],
+                    "init_batch_size": given,
+                }
+                make_train(0, jdata, mdata)
+                with open(
+                    os.path.join("iter.000000", "00.train", "000", "input.json")
+                ) as fp:
+                    training = json.load(fp)["training"]
+                self.assertEqual(training["batch_size"], expected)
+                shutil.rmtree("iter.000000")
+
 
 if __name__ == "__main__":
     unittest.main()

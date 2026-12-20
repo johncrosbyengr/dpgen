@@ -138,6 +138,15 @@ MAX_PAUSE = 1800.0
 # it (P4b rule 8), unless the stage's dispatch options say otherwise.
 DEFAULT_UNREACHABLE_TIMEOUT = 7200
 
+# A finished batch whose download fails although the machine answered is
+# tried again at the next checks, this many times and without pausing its
+# entry, before the failure counts as trouble.  On a shared file system a
+# file just written on a compute node can stay unreadable from the login
+# node for a little while: an NFSv4 server that has delegated the file to
+# the compute node makes tar's open fail ("Cannot open: Resource
+# temporarily unavailable") until the node gives the file back.
+DOWNLOAD_RETRIES = 3
+
 # The structure file whose atom count decides routing (P5), per stage,
 # with the dpdata format that reads it.  Any other stage, a task folder
 # without that file, or a file dpdata cannot parse leaves the task's
@@ -329,6 +338,9 @@ class _Batch:
     # reconnect attempt (P4b); its second failure is tolerated: only the
     # stderr excerpt is lost, not results
     error_info_trouble: bool = False
+    # downloads that failed with the machine answering, each retried
+    # quietly at the next check (DOWNLOAD_RETRIES)
+    download_retries: int = 0
 
     @property
     def label(self) -> str:
@@ -1680,6 +1692,19 @@ class _PoolDispatcher:
                 )
                 submission.download_jobs(include_failed=True)
         except Exception as e:
+            if not _connection_error(e) and batch.download_retries < DOWNLOAD_RETRIES:
+                # the machine answered, but a result it has just written
+                # could not be read yet: the batch stays in flight and its
+                # download is tried again at the next check, the entry
+                # untroubled, nothing judged or recorded meanwhile
+                batch.download_retries += 1
+                dlog.info(
+                    f"{self.stage}: entry '{entry.name}' batch {batch.label}: "
+                    f"download failed ({self._error_text(e).strip()}); results "
+                    f"just written may not be readable yet, trying again at the "
+                    f"next check ({batch.download_retries}/{DOWNLOAD_RETRIES})"
+                )
+                return False
             # a failing download is trouble every time (P4b-fix2 rule 3):
             # the batch waits for the entry's reconnect and downloads then,
             # nothing judged or recorded meanwhile
